@@ -133,6 +133,8 @@ struct PreferencesView: View {
     @EnvironmentObject var library: Library
     @State private var time = Date()
     @State private var reminders = ""
+    @State private var zerosslKid = ""
+    @State private var zerosslHmac = ""
     @State private var restore = ""
     @State private var confirm = false
     private var clock: DateFormatter {
@@ -161,6 +163,20 @@ struct PreferencesView: View {
                 Text("Days before expiry for new certificates. Leave blank to disable. Change individual reminders under Automation. Failed tasks are checked every 15 minutes.").foregroundStyle(.secondary)
                 Button("Save schedule") { save(["action": "schedule", "time": clock.string(from: time), "reminders": reminders], message: "Schedule saved.") }.buttonStyle(.borderedProminent)
                 if !library.scheduler.isEmpty { Text(library.scheduler).foregroundStyle(.red) }
+            }
+            Section("ZeroSSL ACME credentials") {
+                Text(library.zerosslConfigured ? "ZeroSSL EAB credentials are saved in Keychain. Enter new values to replace them." : "Generate EAB credentials in your ZeroSSL dashboard under Developer → EAB Credentials for ACME Clients.").foregroundStyle(.secondary)
+                FormInput("EAB KID", text: $zerosslKid, hint: "ZeroSSL EAB KID")
+                FormInput("EAB HMAC Key", text: $zerosslHmac, hint: "ZeroSSL EAB HMAC Key", secure: true)
+                HStack {
+                    Button("Save ZeroSSL credentials") {
+                        save(["action": "zerossl", "kid": zerosslKid, "hmacKey": zerosslHmac], message: "ZeroSSL EAB credentials saved.")
+                        zerosslKid = ""; zerosslHmac = ""
+                    }.buttonStyle(.borderedProminent).disabled(zerosslKid.isEmpty || zerosslHmac.isEmpty)
+                    if library.zerosslConfigured {
+                        Button("Clear", role: .destructive) { save(["action": "zerossl", "clear": true], message: "ZeroSSL credentials cleared.") }
+                    }
+                }
             }
             Section("Settings backup") {
                 Text("Back up certificate references, history, provider settings, destinations, profiles and the schedule. Keep the backup private. Certificate files, private keys and Keychain secrets stay on this Mac.")

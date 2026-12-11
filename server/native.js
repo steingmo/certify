@@ -23,13 +23,14 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
     res.json({
       profiles: state.profiles(),
       schedule: state.settings(),
+      zerosslConfigured: !!auto.keychainGet('ca-zerossl'),
       providers,
       types: providerTypes,
       scheduler: auto.getSchedulerStatus(),
       certificates: serializeCertificates ? serializeCertificates(providers) : [],
     });
   });
-  app.get('/api/control', (req, res) => res.json({ profiles: state.profiles(), schedule: state.settings() }));
+  app.get('/api/control', (req, res) => res.json({ profiles: state.profiles(), schedule: state.settings(), zerosslConfigured: !!auto.keychainGet('ca-zerossl') }));
   app.get('/api/activity', (req, res) => {
     const limit = Number(req.query.limit);
     res.json({ events: state.activity(Number.isInteger(limit) && limit > 0 ? limit : 500) });
@@ -47,6 +48,17 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
       state.transaction(() => state.write('schedule.json', { time, reminders: parseDays(req.body.reminders) }));
       auto.syncScheduler();
       state.audit('Changed daily check time', '', null, time);
+    } else if (action === 'zerossl') {
+      if (req.body.clear) {
+        auto.keychainDelete('ca-zerossl');
+        state.audit('Cleared ZeroSSL EAB credentials');
+      } else {
+        const kid = String(req.body.kid || '').trim();
+        const hmacKey = String(req.body.hmacKey || '').trim();
+        if (!kid || !hmacKey) throw new Error('Enter both ZeroSSL EAB KID and HMAC Key.');
+        auto.keychainSet('ca-zerossl', { kid, hmacKey });
+        state.audit('Saved ZeroSSL EAB credentials');
+      }
     } else throw new Error('Unknown settings operation.');
     res.json({ ok: true });
   });
@@ -150,7 +162,7 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
           return res.json({ jobId: startJob(async log => {
             const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'certify-'));
             try {
-              await auto.issueWithProvider({ ...cert, env: 'staging', folder }, log);
+              await auto.issueWithProvider({ ...cert, ca: 'letsencrypt', env: 'staging', folder }, log);
               auto.record(id, 'Staging test');
               return { ok: true };
             } catch (err) { auto.record(id, 'Staging test', auto.friendlyError(err)); throw err; }
@@ -159,7 +171,7 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
         case 'revoke': {
           if (!['production', 'staging'].includes(cert.env) || cert.revoked) throw new Error('Cannot revoke this certificate.');
           const acme = getAcme();
-          const client = new acme.Client({ directoryUrl: acme.directory.letsencrypt[cert.env], accountKey: await auto.getAccountKey(cert.env) });
+          const client = new acme.Client(await auto.acmeClientOptions(cert.env, cert.ca || 'letsencrypt'));
           await client.createAccount({ onlyReturnExisting: true });
           await client.revokeCertificate(read());
           auto.record(id, 'Revoked', null, { revoked: true, autoRenew: false, monitor: '', warnDays: 0 });

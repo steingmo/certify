@@ -578,3 +578,34 @@ test('WinRM HTTPS client supports NTLMv2, Basic auth, stdin PFX delivery and ser
   assert.equal(deployStdin.target, 'www.example.org');
   assert(deployStdin.pfx && deployStdin.password);
 });
+
+test('ZeroSSL CA uses production directory, separate account key and Keychain EAB credentials', async t => {
+  const { parseRequest } = require('./server');
+  const parsed = parseRequest({ domains: 'zero.example.org', email: 'ops@example.org', environment: 'staging', ca: 'zerossl' });
+  assert.equal(parsed.ca, 'zerossl');
+  assert.equal(parsed.env, 'production');
+
+  await assert.rejects(() => auto.acmeClientOptions('production', 'zerossl'), /EAB KID/);
+  await assert.rejects(() => auto.acmeClientOptions('staging', 'zerossl'), /production/);
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const headers = { Authorization: 'Bearer ' + process.env.CERTIFY_SESSION, 'Content-Type': 'application/json' };
+  const post = async (route, data) => (await fetch(base + route, { headers, method: 'POST', body: JSON.stringify(data) })).json();
+  const get = async route => (await fetch(base + route, { headers })).json();
+
+  await post('settings', { action: 'zerossl', kid: 'kid-123', hmacKey: 'hmac-secret-456' });
+  const boot = await get('bootstrap');
+  assert.equal(boot.zerosslConfigured, true);
+  assert(!JSON.stringify(boot).includes('hmac-secret-456'));
+
+  const opts = await auto.acmeClientOptions('production', 'zerossl');
+  assert.equal(opts.directoryUrl, 'https://acme.zerossl.com/v2/DV90');
+  assert.deepEqual(opts.externalAccountBinding, { kid: 'kid-123', hmacKey: 'hmac-secret-456' });
+  assert(fs.existsSync(path.join(auto.DATA_DIR, 'account-zerossl.pem')));
+
+  await post('settings', { action: 'zerossl', clear: true });
+  assert.equal((await get('bootstrap')).zerosslConfigured, false);
+});

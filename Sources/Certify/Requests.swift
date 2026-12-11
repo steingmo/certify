@@ -17,6 +17,7 @@ struct RequestView: View {
     @EnvironmentObject var library: Library
     @State private var domains = ""
     @State private var email = ""
+    @State private var ca = "letsencrypt"
     @State private var environment = "staging"
     @State private var folder = ""
     @State private var provider = ""
@@ -35,7 +36,8 @@ struct RequestView: View {
 
     func submit() {
         library.perform("Requesting certificate…") {
-            let body: JSON = ["domains": domains, "email": email, "environment": environment,
+            let env = ca == "zerossl" ? "production" : environment
+            let body: JSON = ["domains": domains, "email": email, "ca": ca, "environment": env,
                               "saveFolder": folder, "providerId": provider, "autoRenew": renew]
             let result = try await library.api(provider.isEmpty ? "order" : "auto-issue", body)
             if provider.isEmpty {
@@ -52,11 +54,25 @@ struct RequestView: View {
                     FormInput("Domains", text: $domains, hint: "example.com\n*.example.com", multiline: true)
                     Text("Enter one domain per line. The first names the output folder.").foregroundStyle(.secondary)
                     FormInput("Contact email", text: $email, hint: "admin@example.com")
-                    Picker("Let’s Encrypt", selection: $environment) {
-                        Text("Staging").tag("staging")
-                        Text("Production").tag("production")
-                    }.pickerStyle(.segmented)
-                    if environment == "staging" { Text("Test certificates are untrusted and saved under .staging.").foregroundStyle(.secondary) }
+                    Picker("Certificate authority", selection: $ca) {
+                        Text("Let’s Encrypt").tag("letsencrypt")
+                        Text("ZeroSSL").tag("zerossl")
+                    }.pickerStyle(.segmented).onChange(of: ca) { next in
+                        if next == "zerossl" { environment = "production" }
+                    }
+                    if ca == "letsencrypt" {
+                        Picker("Environment", selection: $environment) {
+                            Text("Staging").tag("staging")
+                            Text("Production").tag("production")
+                        }.pickerStyle(.segmented)
+                        if environment == "staging" { Text("Test certificates are untrusted and saved under .staging.").foregroundStyle(.secondary) }
+                    } else {
+                        Text(library.zerosslConfigured ? "ZeroSSL issues production 90-day certificates using your saved EAB credentials." : "ZeroSSL requires EAB credentials. Save your EAB KID and HMAC Key in Settings first.")
+                            .foregroundStyle(library.zerosslConfigured ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                        if !library.zerosslConfigured {
+                            Button("Open Settings…") { library.page = .preferences }.buttonStyle(.link)
+                        }
+                    }
                     HStack {
                         FormInput("Save folder", text: $folder, hint: "Application Support/Certify/certs")
                         Button("Choose…") { if let path = chooseFile(folder: true) { folder = path } }
@@ -68,10 +84,14 @@ struct RequestView: View {
                     else { Text("You’ll need to add DNS TXT records at your provider.").foregroundStyle(.secondary) }
                 }
                 Section {
-                    Link("Let’s Encrypt subscriber agreement", destination: URL(string: "https://letsencrypt.org/repository/")!)
+                    if ca == "zerossl" {
+                        Link("ZeroSSL subscriber agreement", destination: URL(string: "https://zerossl.com/terms-of-service/")!)
+                    } else {
+                        Link("Let’s Encrypt subscriber agreement", destination: URL(string: "https://letsencrypt.org/repository/")!)
+                    }
                     Text("By continuing you agree to the subscriber agreement. Reissuing to an existing folder replaces its files and resets its automation settings.")
-                    Button("Continue") { if environment == "production" { confirm = true } else { submit() } }
-                        .buttonStyle(.borderedProminent).disabled(domains.isEmpty || email.isEmpty)
+                    Button("Continue") { if ca == "zerossl" || environment == "production" { confirm = true } else { submit() } }
+                        .buttonStyle(.borderedProminent).disabled(domains.isEmpty || email.isEmpty || (ca == "zerossl" && !library.zerosslConfigured))
                 }
             } else {
                 Section("Add these TXT records, then check DNS") {

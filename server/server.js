@@ -74,7 +74,7 @@ function validateDomain(d) {
 /* ------------------------------------------------------ 1. create order */
 
 /** Validates the Step 1 form; returns { list, email, env, folder } or throws a user-facing Error. */
-function parseRequest({ domains, email, environment, saveFolder } = {}) {
+function parseRequest({ domains, email, environment, saveFolder, ca } = {}) {
   const list = String(domains || '')
     .split(/\r?\n/)
     .map((d) => d.trim().toLowerCase())
@@ -83,26 +83,23 @@ function parseRequest({ domains, email, environment, saveFolder } = {}) {
   const bad = list.find((d) => !validateDomain(d));
   if (bad) throw new Error(`"${bad}" is not a valid domain name.`);
   if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error('Enter a valid contact email.');
-  const env = environment === 'production' ? 'production' : 'staging';
+  const authority = auto.normalizeCa(ca);
+  const env = authority === 'zerossl' || environment === 'production' ? 'production' : 'staging';
   const folder = saveFolder && saveFolder.trim() ? path.resolve(saveFolder.trim()) : path.join(process.cwd(), 'certs');
   const dest = env === 'staging' ? path.join(folder, '.staging') : folder;
   const existing = auto.listCertificates().find(c => auto.directory(c) === path.join(dest, sanitizeFolderName(list[0])));
   if (existing && (existing.env !== env || existing.domains[0] !== list[0])) throw new Error('Another certificate uses this folder. Choose a separate folder.');
-  return { list, email, env, folder: dest };
+  return { list, email, env, folder: dest, ca: authority };
 }
 
 app.post('/api/order', async (req, res) => {
   let parsed;
   try { parsed = parseRequest(req.body); } catch (err) { return res.status(400).json({ error: err.message }); }
   try {
-    const { list, email, env, folder } = parsed;
+    const { list, email, env, folder, ca } = parsed;
 
     const acme = getAcme();
-    const accountKey = await getAccountKey(env);
-    const client = new acme.Client({
-      directoryUrl: acme.directory.letsencrypt[env],
-      accountKey,
-    });
+    const client = new acme.Client(await auto.acmeClientOptions(env, ca));
 
     await client.createAccount({
       termsOfServiceAgreed: true,
@@ -136,9 +133,9 @@ app.post('/api/order', async (req, res) => {
     }
 
     const id = String(orderSeq++);
-    orders.set(id, { client, order, pending, records, list, env, folder, email });
+    orders.set(id, { client, order, pending, records, list, env, folder, email, ca });
 
-    res.json({ id, environment: env, saveFolder: folder, records });
+    res.json({ id, environment: env, ca, saveFolder: folder, records });
   } catch (err) {
     res.status(500).json({ error: friendlyError(err) });
   }
@@ -194,7 +191,7 @@ app.post('/api/issue', async (req, res) => {
       const finalized = await client.finalizeOrder(order, csr);
       const issued = auto.writeCertFiles(folder, list, certKey, await client.getCertificate(finalized));
       entry.issued = issued;
-      const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, folder, isolated: true });
+      const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, ca: entry.ca || 'letsencrypt', folder, isolated: true });
       entry.certificateId = cert.id;
       if (token) orders.delete(String(req.body.id));
       auto.record(cert.id, 'Issued manually');
@@ -310,13 +307,13 @@ app.delete('/api/providers/:id', (req, res) => {
 app.post('/api/auto-issue', (req, res) => {
   let parsed;
   try { parsed = parseRequest(req.body); } catch (err) { return res.status(400).json({ error: err.message }); }
-  const { list, email, env, folder } = parsed;
+  const { list, email, env, folder, ca } = parsed;
   const providerId = String(req.body.providerId || '');
   if (!auto.listProviders().some((p) => p.id === providerId)) return res.status(400).json({ error: 'Choose a DNS provider.' });
 
   const jobId = startJob(log => state.exclusive('certificate:' + auto.directory({ folder, domains: list }), async () => {
-    const issued = await auto.issueWithProvider({ domains: list, email, env, folder, providerId }, log);
-    const cert = auto.addCertificate({ domains: list, email, env, folder, isolated: true, providerId, autoRenew: !!req.body.autoRenew, lastRun: new Date().toISOString(), lastError: null });
+    const issued = await auto.issueWithProvider({ domains: list, email, env, folder, providerId, ca }, log);
+    const cert = auto.addCertificate({ domains: list, email, env, ca, folder, isolated: true, providerId, autoRenew: !!req.body.autoRenew, lastRun: new Date().toISOString(), lastError: null });
     auto.record(cert.id, 'Issued');
     if (cert.autoRenew) log('Automatic renewal is on.');
     // Register like a manual order so Step 3 downloads / PFX export work unchanged.

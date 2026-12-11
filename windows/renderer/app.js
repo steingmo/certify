@@ -35,6 +35,7 @@ const state = {
   types: [],
   profiles: [],
   schedule: { time: '03:17', reminders: [30, 14, 7, 1] },
+  zerosslConfigured: false,
   events: [],
   schedulerError: '',
   busy: false,
@@ -130,6 +131,7 @@ async function refresh() {
   const [boot, act] = await Promise.all(reqs);
   state.profiles = boot.profiles || [];
   state.schedule = boot.schedule || state.schedule;
+  state.zerosslConfigured = !!boot.zerosslConfigured;
   state.providers = boot.providers || [];
   state.types = boot.types || [];
   state.schedulerError = boot.scheduler?.error || '';
@@ -504,13 +506,15 @@ function renderCertModal() {
 function renderRequest(root) {
   root.innerHTML = `
     <div class="card">
-      <h2>Request a Let's Encrypt certificate</h2>
+      <h2>Request an ACME certificate</h2>
       <div class="field"><label>Domains (one per line)</label><textarea id="req-domains" placeholder="example.com&#10;*.example.com"></textarea></div>
       <div class="grid-2">
-        <div class="field"><label>Contact email</label><input type="email" id="req-email" placeholder="admin@example.com" /></div>
+        <div class="field"><label>Certificate authority</label><select id="req-ca"><option value="letsencrypt">Let's Encrypt</option><option value="zerossl">ZeroSSL</option></select></div>
         <div class="field"><label>Environment</label><select id="req-env"><option value="staging">Staging (test)</option><option value="production">Production</option></select></div>
       </div>
+      <div class="hint" id="req-ca-hint" style="margin-bottom:12px"></div>
       <div class="grid-2">
+        <div class="field"><label>Contact email</label><input type="email" id="req-email" placeholder="admin@example.com" /></div>
         <div class="field">
           <label>DNS provider</label>
           <select id="req-provider">
@@ -518,12 +522,12 @@ function renderRequest(root) {
             ${state.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
           </select>
         </div>
-        <div class="field">
-          <label>Save folder</label>
-          <div class="field-row">
-            <input type="text" id="req-folder" placeholder="Default Certify folder" />
-            <button class="btn" id="req-browse">Browse…</button>
-          </div>
+      </div>
+      <div class="field">
+        <label>Save folder</label>
+        <div class="field-row">
+          <input type="text" id="req-folder" placeholder="Default Certify folder" />
+          <button class="btn" id="req-browse">Browse…</button>
         </div>
       </div>
       <div class="field"><label><input type="checkbox" id="req-autorenew" checked /> Enable automatic renewal (when using a DNS provider)</label></div>
@@ -541,16 +545,36 @@ function renderRequest(root) {
     ` : ''}
   `;
 
+  const updateCa = () => {
+    const ca = document.getElementById('req-ca').value;
+    const envEl = document.getElementById('req-env');
+    const hint = document.getElementById('req-ca-hint');
+    if (ca === 'zerossl') {
+      envEl.value = 'production';
+      envEl.disabled = true;
+      hint.textContent = state.zerosslConfigured
+        ? 'ZeroSSL issues production 90-day certificates using your saved EAB credentials.'
+        : 'ZeroSSL requires EAB credentials — save your EAB KID and HMAC Key in Settings first.';
+    } else {
+      envEl.disabled = false;
+      hint.textContent = '';
+    }
+  };
+  document.getElementById('req-ca').onchange = updateCa;
+  updateCa();
+
   document.getElementById('req-browse').onclick = async () => {
     const dir = await window.certify.chooseFile(true);
     if (dir) document.getElementById('req-folder').value = dir;
   };
   document.getElementById('req-submit').onclick = () => perform('Requesting certificate…', async () => {
     const providerId = document.getElementById('req-provider').value;
+    const ca = document.getElementById('req-ca').value;
     const body = {
       domains: document.getElementById('req-domains').value,
       email: document.getElementById('req-email').value.trim(),
-      environment: document.getElementById('req-env').value,
+      ca,
+      environment: ca === 'zerossl' ? 'production' : document.getElementById('req-env').value,
       saveFolder: document.getElementById('req-folder').value.trim(),
       providerId,
       autoRenew: document.getElementById('req-autorenew').checked,
@@ -1086,6 +1110,18 @@ function renderSettings(root) {
       <button class="btn btn-primary" id="set-save">Save schedule</button>
     </div>
     <div class="card">
+      <h2>ZeroSSL ACME credentials</h2>
+      <p class="row-sub">${state.zerosslConfigured ? 'ZeroSSL EAB credentials are saved. Enter new values to replace them.' : 'Generate EAB credentials in your ZeroSSL dashboard under Developer → EAB Credentials for ACME Clients.'}</p>
+      <div class="grid-2">
+        <div class="field"><label>EAB KID</label><input type="text" id="z-kid" placeholder="ZeroSSL EAB KID" /></div>
+        <div class="field"><label>EAB HMAC Key</label><input type="password" id="z-hmac" placeholder="ZeroSSL EAB HMAC Key" /></div>
+      </div>
+      <div class="flex-row">
+        <button class="btn btn-primary" id="z-save">Save ZeroSSL credentials</button>
+        ${state.zerosslConfigured ? '<button class="btn btn-danger" id="z-clear">Clear</button>' : ''}
+      </div>
+    </div>
+    <div class="card">
       <h2>Backup & restore settings</h2>
       <p class="row-sub">Backups exclude private keys and stored credentials and can be restored on this installation.</p>
       <div class="flex-row">
@@ -1101,6 +1137,19 @@ function renderSettings(root) {
       reminders: document.getElementById('set-rem').value,
     });
     state.notice = 'Schedule updated.';
+  });
+  document.getElementById('z-save').onclick = () => perform('Saving ZeroSSL credentials…', async () => {
+    await api('settings', {
+      action: 'zerossl',
+      kid: document.getElementById('z-kid').value.trim(),
+      hmacKey: document.getElementById('z-hmac').value.trim(),
+    });
+    state.notice = 'ZeroSSL EAB credentials saved.';
+  });
+  const zClear = document.getElementById('z-clear');
+  if (zClear) zClear.onclick = () => perform('Clearing ZeroSSL credentials…', async () => {
+    await api('settings', { action: 'zerossl', clear: true });
+    state.notice = 'ZeroSSL credentials cleared.';
   });
   document.getElementById('set-backup').onclick = async () => {
     const file = await window.certify.saveFile('certify-backup.json');

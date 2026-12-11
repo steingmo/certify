@@ -78,6 +78,7 @@ final class Library: ObservableObject {
     @Published var types: [JSON] = []
     @Published var profiles: [JSON] = []
     @Published var schedule: JSON = [:]
+    @Published var zerosslConfigured = false
     @Published var events: [JSON] = []
     @Published var activeTarget = ""
     var failedCount: Int { certificates.reduce(0) { $0 + $1.failures.count } }
@@ -174,6 +175,7 @@ final class Library: ObservableObject {
         let (bootstrap, activity) = try await (bootstrapReq, activityReq)
         profiles = bootstrap.rows("profiles")
         schedule = bootstrap["schedule"] as? JSON ?? [:]
+        zerosslConfigured = bootstrap.flag("zerosslConfigured")
         providers = bootstrap.rows("providers")
         types = bootstrap.rows("types")
         let sched = bootstrap["scheduler"] as? JSON ?? [:]

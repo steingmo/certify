@@ -29,9 +29,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const baseDomain = (domain) => domain.replace(/^\*\./, '');
 const sanitizeFolderName = (domain) => baseDomain(domain).replace(/[^a-zA-Z0-9.\-_]/g, '_');
+const normalizeCa = (ca) => (ca === 'zerossl' ? 'zerossl' : 'letsencrypt');
+const caLabel = (ca) => (normalizeCa(ca) === 'zerossl' ? 'ZeroSSL' : "Let's Encrypt");
 
-async function getAccountKey(env) {
-  const keyPath = path.join(DATA_DIR, `account-${env}.pem`);
+async function getAccountKey(env, ca = 'letsencrypt') {
+  const file = normalizeCa(ca) === 'zerossl' ? 'account-zerossl.pem' : `account-${env}.pem`;
+  const keyPath = path.join(DATA_DIR, file);
   if (fs.existsSync(keyPath)) return fs.readFileSync(keyPath);
   const key = await getAcme().crypto.createPrivateRsaKey(2048);
   try { fs.writeFileSync(keyPath, key, { mode: 0o600, flag: 'wx' }); }
@@ -40,6 +43,27 @@ async function getAccountKey(env) {
     throw err;
   }
   return key;
+}
+
+async function acmeClientOptions(env, ca = 'letsencrypt') {
+  const acme = getAcme();
+  const authority = normalizeCa(ca);
+  if (authority === 'zerossl') {
+    if (env === 'staging') throw new Error('ZeroSSL only supports production certificates.');
+    const eab = module.exports.keychainGet('ca-zerossl');
+    if (!eab?.kid || !eab?.hmacKey) {
+      throw new Error('Save your ZeroSSL EAB KID and HMAC Key in Settings first.');
+    }
+    return {
+      directoryUrl: acme.directory.zerossl.production,
+      accountKey: await getAccountKey('production', 'zerossl'),
+      externalAccountBinding: { kid: eab.kid, hmacKey: eab.hmacKey },
+    };
+  }
+  return {
+    directoryUrl: acme.directory.letsencrypt[env],
+    accountKey: await getAccountKey(env, 'letsencrypt'),
+  };
 }
 
 function friendlyError(err) {
@@ -257,7 +281,7 @@ async function waitForTxt(fqdn, value, zone, log) {
   throw new Error(`The TXT record ${fqdn} did not appear on all name servers within 10 minutes.`);
 }
 
-async function issueWithProvider({ domains, email, env, folder, providerId }, log = () => {}) {
+async function issueWithProvider({ domains, email, env, folder, providerId, ca = 'letsencrypt' }, log = () => {}) {
   const account = listProviders().find((p) => p.id === providerId);
   if (!account) throw new Error('The DNS provider for this certificate no longer exists.');
   const provider = dnsProviders[account.type];
@@ -266,12 +290,13 @@ async function issueWithProvider({ domains, email, env, folder, providerId }, lo
   const cfg = { ...account.config, ...secrets };
 
   const acme = getAcme();
-  const client = new acme.Client({ directoryUrl: acme.directory.letsencrypt[env], accountKey: await getAccountKey(env) });
+  const authority = normalizeCa(ca);
+  const client = new acme.Client(await acmeClientOptions(env, authority));
   // RSA 2048 keeps the resulting PFX importable everywhere (incl. older Windows).
   const [certKey, csr] = await acme.crypto.createCsr({ commonName: domains[0], altNames: domains }, await acme.crypto.createPrivateRsaKey(2048));
   const created = new Map();
 
-  log(`Ordering a certificate from Let's Encrypt (${env})…`);
+  log(`Ordering a certificate from ${caLabel(authority)} (${env})…`);
   const chain = await client.auto({
     csr,
     email,
@@ -630,7 +655,10 @@ async function syncSchedulerAsync() {
 module.exports = {
   DATA_DIR, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
+  normalizeCa,
+  caLabel,
   getAccountKey,
+  acmeClientOptions,
   friendlyError,
   writeCertFiles,
   buildPfx,

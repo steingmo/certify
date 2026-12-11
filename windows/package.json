@@ -1,6 +1,6 @@
 {
   "name": "certify-windows",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Certify — SSL/TLS certificate management, automated renewal and deployment for Windows",
   "main": "main.js",
   "scripts": {
