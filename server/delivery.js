@@ -4,6 +4,10 @@ const tls = require('node:tls');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { describe } = require('./files');
+const winrm = require('./winrm');
+
+const isWinrm = (kind) => kind === 'winrm-iis' || kind === 'winrm-rds';
+const usesLogin = (kind) => kind === 'synology' || isWinrm(kind);
 
 const sshOptions = ['-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=15'];
 const formats = ['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem'];
@@ -39,6 +43,16 @@ function validate({ kind, host, target }) {
   }
   if (kind === 'synology') {
     if (!/^[a-z0-9.-]+(:\d+)?$/i.test(host) || !target) throw new Error('Enter DSM host:port and an existing certificate description.');
+    return;
+  }
+  if (isWinrm(kind)) {
+    if (!/^[a-z0-9.-]+(:\d+)?$/i.test(host)) throw new Error('Enter a WinRM host or host:port (default 5986).');
+    winrm.parseHost(host);
+    if (kind === 'winrm-iis') {
+      if (!/^[a-z0-9.-]+$/i.test(target)) throw new Error('Enter an IIS HTTPS binding hostname.');
+    } else if (!['RDGateway', 'RDWebAccess', 'RDPublishing', 'RDRedirector'].includes(target)) {
+      throw new Error('Select a valid RDS role.');
+    }
     return;
   }
   if (!/^(?:[\w.]+@)?[a-z0-9][a-z0-9.-]*$/i.test(host)) throw new Error('Enter an SSH host or user@host.');
@@ -99,17 +113,20 @@ try {
 } finally { Remove-Item $file -Force }
 `;
 
-function account(certId, destinationId) {
-  return 'dsm-' + certId + (destinationId && destinationId !== 'legacy' ? '-' + destinationId : '');
+function account(certId, destinationId, kind = 'synology') {
+  const prefix = isWinrm(kind) ? 'winrm-' : 'dsm-';
+  return prefix + certId + (destinationId && destinationId !== 'legacy' ? '-' + destinationId : '');
 }
 
-function dsmLogin(cert, dest, auto) {
+function serviceLogin(cert, dest, auto) {
   if (dest.profileId) {
     const state = require('./state');
-    if (!state.profiles().some(p => p.id === dest.profileId && p.host === dest.host && p.kind === 'synology')) throw new Error('Missing DSM profile.');
+    if (!state.profiles().some(p => p.id === dest.profileId && p.host === dest.host && p.kind === dest.kind)) {
+      throw new Error('Missing server profile.');
+    }
     return auto.keychainGet(state.profileAccount(dest.profileId));
   }
-  return auto.keychainGet(account(cert.id, dest.id));
+  return auto.keychainGet(account(cert.id, dest.id, dest.kind));
 }
 
 const services = {
@@ -124,10 +141,20 @@ async function preflight(cert, dest, auto, execute = run) {
   if (kind === 'script') return 'Executable is accessible. It was not run.';
   if (kind === 'synology') {
     const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
-    const login = dest.profileId ? dsmLogin(cert, dest, auto) : dest.user && dest.password ?
-      { user: dest.user, password: dest.password } : previous && dsmLogin(cert, previous, auto);
+    const login = dest.profileId ? serviceLogin(cert, dest, auto) : dest.user && dest.password ?
+      { user: dest.user, password: dest.password } : previous && serviceLogin(cert, previous, auto);
     await synology(host, target, null, login);
     return 'DSM login and certificate description verified.';
+  }
+  if (isWinrm(kind)) {
+    const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
+    const login = dest.profileId ? serviceLogin(cert, dest, auto) : dest.user && dest.password ?
+      { user: dest.user, password: dest.password } : previous && serviceLogin(cert, previous, auto);
+    const check = kind === 'winrm-iis'
+      ? "Import-Module WebAdministration; if (@(Get-WebBinding -Protocol https -HostHeader '" + target + "').Count -ne 1) {exit 1}"
+      : "Import-Module RemoteDesktop; Get-RDCertificate -Role " + target;
+    await winrm.runPowerShell(host, login, "$ErrorActionPreference='Stop'; " + check);
+    return 'WinRM HTTPS and Windows target verified. No certificate was written.';
   }
   if (kind === 'azure') {
     await execute('az', ['keyvault', 'certificate', 'list', '--vault-name', host, '--query', '[0].id']);
@@ -181,7 +208,13 @@ async function deploy(cert, auto, execute = run) {
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||
       new crypto.X509Certificate(read('fullchain.pem')).fingerprint256 !== leaf.fingerprint256) throw new Error('Check certificate validity and key before deploying.');
   if (kind === 'script') return execute(target, [dir, cert.domains[0]]);
-  if (kind === 'synology') return synology(host, target, dir, dsmLogin(cert, cert.delivery, auto));
+  if (kind === 'synology') return synology(host, target, dir, serviceLogin(cert, cert.delivery, auto));
+  if (isWinrm(kind)) {
+    const password = crypto.randomBytes(32).toString('hex');
+    const pfx = auto.buildPfx(key.toString(), read('fullchain.pem').toString(), password, cert.domains[0]).toString('base64');
+    const winKind = kind === 'winrm-iis' ? 'iis' : 'rds';
+    return winrm.runPowerShell(host, serviceLogin(cert, cert.delivery, auto), windows, JSON.stringify({ kind: winKind, target, password, pfx }));
+  }
   if (kind === 'azure') {
     const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'certify-'));
     const file = path.join(tmp, 'bundle.pem');
@@ -263,4 +296,4 @@ async function alert(auto, message, test = false) {
   if (errors.length) throw new Error(errors.join(', '));
 }
 
-module.exports = { preflight, activate, account, validate, deploy, monitor, endpoint, alert };
+module.exports = { preflight, activate, account, validate, deploy, monitor, endpoint, alert, isWinrm, usesLogin };

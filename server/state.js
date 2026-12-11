@@ -94,7 +94,7 @@ function profile(input, auto) {
     if (input.remove) {
       if (!old || linked) throw new Error('Detach this profile from every destination before removing it.');
       write('servers.json', rows.filter(r => r.id !== id));
-      if (old.kind === 'synology') auto.keychainDelete(profileAccount(id));
+      if (require('./delivery').usesLogin(old.kind)) auto.keychainDelete(profileAccount(id));
       audit('Removed server', old.name);
       return;
     }
@@ -102,8 +102,9 @@ function profile(input, auto) {
     const name = String(input.name || '').trim();
     if (!host || !name || rows.some(r => r.id !== id && r.name === name)) throw new Error('Enter a unique profile name and host.');
     if (old && (kind !== old.kind || host !== old.host)) throw new Error('Create a new profile to change the host or type.');
-    require('./delivery').validate({ kind, host, target: ({ iis: 'test.example', rds: 'RDGateway', azure: 'example', synology: 'test' })[kind] || '/srv' });
-    if (kind === 'synology') {
+    const del = require('./delivery');
+    del.validate({ kind, host, target: ({ iis: 'test.example', rds: 'RDGateway', 'winrm-iis': 'test.example', 'winrm-rds': 'RDGateway', azure: 'example', synology: 'test' })[kind] || '/srv' });
+    if (del.usesLogin(kind)) {
       if (user && password) auto.keychainSet(profileAccount(id), { user, password });
       else if (!old || user || password) throw new Error('Enter a username and password.');
     }

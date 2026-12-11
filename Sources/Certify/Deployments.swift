@@ -1,10 +1,14 @@
 import SwiftUI
 
 let destinationNames = [
-    "sftp": "SFTP", "nginx": "Nginx", "apache": "Apache", "iis": "Windows IIS",
-    "rds": "Remote Desktop Services", "azure": "Azure Key Vault",
+    "sftp": "SFTP", "nginx": "Nginx", "apache": "Apache", "iis": "Windows IIS (SSH)",
+    "rds": "Remote Desktop Services (SSH)", "winrm-iis": "Windows IIS (WinRM)",
+    "winrm-rds": "Remote Desktop Services (WinRM)", "azure": "Azure Key Vault",
     "synology": "Synology DSM", "script": "Custom executable"
 ]
+
+func isWinRM(_ kind: String) -> Bool { kind == "winrm-iis" || kind == "winrm-rds" }
+func usesLogin(_ kind: String) -> Bool { kind == "synology" || isWinRM(kind) }
 
 extension Certificate {
     var canDeploy: Bool { data.string("env") != "staging" && !data.flag("revoked") }
@@ -197,10 +201,10 @@ private struct DestinationEditor: View {
         _target = State(initialValue: initial.string("target"))
     }
 
-    private var canKeepLogin: Bool { initial.string("profileId").isEmpty && initial.string("kind") == "synology" && initial.string("host") == host }
+    private var canKeepLogin: Bool { initial.string("profileId").isEmpty && usesLogin(initial.string("kind")) && initial.string("kind") == service && initial.string("host") == host }
     private var ready: Bool {
         guard !target.isEmpty, service == "script" || !address.isEmpty else { return false }
-        return service != "synology" || profile != nil || (!user.isEmpty && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
+        return !usesLogin(service) || profile != nil || (!user.isEmpty && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
     }
     private var service: String { profile?.string("kind") ?? kind }
     private var address: String { profile?.string("host") ?? host }
@@ -224,7 +228,7 @@ private struct DestinationEditor: View {
                 Text(library.profiles[i].string("name")).tag(library.profiles[i].string("id"))
             }
         }.onChange(of: profileID) { _ in
-            user = ""; secret = ""; target = service == "rds" ? "RDGateway" : ""
+            user = ""; secret = ""; target = (service == "rds" || service == "winrm-rds") ? "RDGateway" : ""
             if profileID.isEmpty { host = "" }
         }
         if let profile {
@@ -233,7 +237,7 @@ private struct DestinationEditor: View {
         Picker("Destination type", selection: $kind) {
             ForEach(destinationNames.keys.sorted(), id: \.self) { key in Text(destinationNames[key]!).tag(key) }
         }.onChange(of: kind) { new in
-            host = ""; user = ""; secret = ""; target = new == "rds" ? "RDGateway" : ""
+            host = ""; user = ""; secret = ""; target = (new == "rds" || new == "winrm-rds") ? "RDGateway" : ""
         }
         }
         if service == "script" {
@@ -251,6 +255,18 @@ private struct DestinationEditor: View {
             FormInput("Certificate description", text: $target, hint: "Existing DSM description")
             if profile == nil { FormInput("DSM username", text: $user, hint: canKeepLogin ? "Leave blank to keep login" : "Enter username") }
             if profile == nil { FormInput("DSM password", text: $secret, hint: canKeepLogin ? "Leave blank to keep login" : "Enter password", secure: true) }
+        } else if isWinRM(service) {
+            if profile == nil { FormInput("WinRM host", text: $host, hint: "server.example.com:5986") }
+            if service == "winrm-rds" {
+                Picker("Role", selection: $target) {
+                    ForEach(["RDGateway", "RDWebAccess", "RDPublishing", "RDRedirector"], id: \.self) { Text($0) }
+                }
+            } else {
+                FormInput("HTTPS binding", text: $target, hint: "www.example.com")
+            }
+            if profile == nil { FormInput("Windows username", text: $user, hint: canKeepLogin ? "Leave blank to keep login" : "Administrator or DOMAIN\\admin") }
+            if profile == nil { FormInput("Windows password", text: $secret, hint: canKeepLogin ? "Leave blank to keep login" : "Enter password", secure: true) }
+            Text("Connects over WinRM HTTPS (default port 5986) using NTLM or Basic authentication.").foregroundStyle(.secondary)
         } else {
             if profile == nil { FormInput("SSH login", text: $host, hint: "user@server.example.com") }
             if service == "rds" {

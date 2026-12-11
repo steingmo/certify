@@ -104,11 +104,11 @@ private struct ProfileEditor: View {
             Picker("Service", selection: $kind) {
                 ForEach(destinationNames.keys.filter { $0 != "script" }.sorted(), id: \.self) { key in Text(destinationNames[key]!).tag(key) }
             }.disabled(!initial.isEmpty)
-            FormInput(kind == "azure" ? "Vault name" : kind == "synology" ? "DSM host" : "SSH login", text: $host,
-                      hint: kind == "azure" ? "my-vault" : kind == "synology" ? "nas.example.com:5001" : "admin@server.example.com").disabled(!initial.isEmpty)
-            if kind == "synology" {
-                FormInput("Username", text: $user, hint: "DSM user")
-                FormInput("Password", text: $password, hint: "DSM password", secure: true)
+            FormInput(kind == "azure" ? "Vault name" : kind == "synology" ? "DSM host" : isWinRM(kind) ? "WinRM host" : "SSH login", text: $host,
+                      hint: kind == "azure" ? "my-vault" : kind == "synology" ? "nas.example.com:5001" : isWinRM(kind) ? "server.example.com:5986" : "admin@server.example.com").disabled(!initial.isEmpty)
+            if usesLogin(kind) {
+                FormInput("Username", text: $user, hint: isWinRM(kind) ? "Administrator or DOMAIN\\admin" : "DSM user")
+                FormInput("Password", text: $password, hint: isWinRM(kind) ? "Windows password" : "DSM password", secure: true)
                 Text("Credentials are shared by linked certificates. Leave both fields empty to keep saved credentials.").foregroundStyle(.secondary)
             }
             if !initial.isEmpty { Text("For a different host or service, create a new profile.").foregroundStyle(.secondary) }

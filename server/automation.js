@@ -196,7 +196,7 @@ function removeCertificate(id) {
   return state.transaction(() => {
     const cert = listCertificates().find(c => c.id === id);
     if (cert) for (const dest of destinations(cert)) {
-      if (dest.kind === 'synology') keychainDelete(delivery.account(id, dest.id));
+      if (delivery.usesLogin(dest.kind)) keychainDelete(delivery.account(id, dest.id, dest.kind));
     }
     writeJson('certificates.json', listCertificates().filter((c) => c.id !== id));
 
@@ -364,8 +364,9 @@ function configureDestination(cert, input, remove = false) {
     const previous = rows.find(d => d.id === input.destinationId);
     if ((remove || input.destinationId) && !previous) throw new Error('Destination no longer exists.');
     const id = previous?.id || crypto.randomUUID();
-    const account = delivery.account(cert.id, id);
     const { kind, host, target, user, password } = input;
+    const account = delivery.account(cert.id, id, kind);
+    const previousAccount = previous ? delivery.account(cert.id, id, previous.kind) : account;
     if (!remove) {
       if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Choose a destination for an active production or imported certificate.');
       const next = { id, kind, host, target, endpoint: input.endpoint || '', retryScript: kind === 'script' && input.retryScript === true };
@@ -384,10 +385,10 @@ function configureDestination(cert, input, remove = false) {
       }
       delivery.validate(next);
       if (rows.some(d => d.id !== id && d.kind === kind && d.host === host && d.target === target)) throw new Error('This destination already exists.');
-      if (kind === 'synology' && !next.profileId) {
+      if (delivery.usesLogin(kind) && !next.profileId) {
         if (user && password) module.exports.keychainSet(account, { user, password });
         else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
-          throw new Error('Enter both DSM username and password for this host.');
+          throw new Error(kind === 'synology' ? 'Enter both DSM username and password for this host.' : 'Enter both WinRM username and password for this host.');
         }
       }
       if (previous) rows[rows.indexOf(previous)] = next;
@@ -395,7 +396,9 @@ function configureDestination(cert, input, remove = false) {
     } else rows.splice(rows.indexOf(previous), 1);
     updateCertificate(cert.id, deliveryFields(rows));
     state.audit(remove ? 'Removed destination' : 'Saved destination', cert.domains[0], null, remove ? previous.host : host);
-    if (previous?.kind === 'synology' && !previous.profileId && (remove || kind !== 'synology' || input.profileId)) module.exports.keychainDelete(account);
+    if (previous && delivery.usesLogin(previous.kind) && !previous.profileId && (remove || kind !== previous.kind || input.profileId)) {
+      module.exports.keychainDelete(previousAccount);
+    }
   });
 }
 

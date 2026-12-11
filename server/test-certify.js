@@ -492,3 +492,89 @@ test('bootstrap endpoint, SSE job stream, parallel rollout and activity limit', 
   const limited = await (await fetch(base + 'activity?limit=2', { headers })).json();
   assert.equal(limited.events.length, 2);
 });
+
+test('WinRM HTTPS client supports NTLMv2, Basic auth, stdin PFX delivery and server profiles', async t => {
+  const https = require('node:https');
+  const winrm = require('./winrm');
+  assert.equal(winrm.md4(Buffer.from('')).toString('hex'), '31d6cfe0d16ae931b73c59d7e0c089c0');
+  assert.equal(winrm.md4(Buffer.from('abc')).toString('hex'), 'a448017aaf21d8525fc10ae87aa6729d');
+
+  let receivedStdin = '';
+  let deletedShell = false;
+  let authed = false;
+  const type2 = Buffer.alloc(32);
+  Buffer.from('NTLMSSP\0', 'ascii').copy(type2, 0);
+  type2.writeUInt32LE(2, 8);
+  Buffer.from('0123456789abcdef', 'hex').copy(type2, 24);
+
+  const server = https.createServer({ key, cert: pem }, (req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const auth = req.headers.authorization || '';
+      if (!authed) {
+        if (!auth) {
+          res.writeHead(401, { 'WWW-Authenticate': 'NTLM' });
+          return res.end();
+        }
+        if (auth.startsWith('NTLM ')) {
+          const raw = Buffer.from(auth.slice(5), 'base64');
+          const msgType = raw.readUInt32LE(8);
+          if (msgType === 1) {
+            res.writeHead(401, { 'WWW-Authenticate': 'NTLM ' + type2.toString('base64') });
+            return res.end();
+          }
+          if (msgType === 3) authed = true;
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/soap+xml;charset=UTF-8' });
+      if (body.includes('/transfer/Create')) {
+        return res.end('<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SHELL-1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>');
+      }
+      if (body.includes('/shell/Command')) {
+        return res.end('<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>');
+      }
+      if (body.includes('/shell/Send')) {
+        const m = body.match(/<rsp:Stream[^>]*>([^<]+)<\/rsp:Stream>/);
+        if (m) receivedStdin += Buffer.from(m[1], 'base64').toString('utf8');
+        return res.end('<s:Envelope><s:Body><rsp:SendResponse/></s:Body></s:Envelope>');
+      }
+      if (body.includes('/shell/Receive')) {
+        return res.end('<s:Envelope><s:Body><rsp:ReceiveResponse><rsp:CommandState State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"><rsp:ExitCode>0</rsp:ExitCode></rsp:CommandState></rsp:ReceiveResponse></s:Body></s:Envelope>');
+      }
+      if (body.includes('/transfer/Delete')) {
+        deletedShell = true;
+        return res.end('<s:Envelope><s:Body/></s:Envelope>');
+      }
+      res.end('<s:Envelope><s:Body/></s:Envelope>');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const host = '127.0.0.1:' + server.address().port;
+  const payload = JSON.stringify({ kind: 'iis', target: 'www.example.org', password: 'secret', pfx: 'UEZY' });
+  const res = await winrm.runPowerShell(host, { user: 'CORP\\admin', password: 'pw' }, 'Write-Output ok', payload, { agentOptions: { rejectUnauthorized: false } });
+  assert.equal(res.exitCode, 0);
+  assert.equal(receivedStdin, payload);
+  assert.equal(deletedShell, true);
+
+  // Validation, profile credentials and Keychain separation
+  delivery.validate({ kind: 'winrm-iis', host: 'win.example.org:5986', target: 'www.example.org' });
+  delivery.validate({ kind: 'winrm-rds', host: 'win.example.org', target: 'RDGateway' });
+  assert.throws(() => delivery.validate({ kind: 'winrm-rds', host: 'win.example.org', target: 'BadRole' }));
+  state.profile({ name: 'WinRM IIS', kind: 'winrm-iis', host: 'win.example.org:5986', user: 'Administrator', password: 'pw' }, auto);
+  const savedProfile = state.profiles().find(p => p.name === 'WinRM IIS');
+  assert(savedProfile && !JSON.stringify(savedProfile).includes('pw'));
+  const psMock = t.mock.method(winrm, 'runPowerShell', async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+  const msg = await delivery.preflight(cert, { kind: 'winrm-iis', host: 'win.example.org:5986', target: 'www.example.org', profileId: savedProfile.id }, auto);
+  assert.match(msg, /WinRM HTTPS/);
+  assert.equal(psMock.mock.callCount(), 1);
+  await delivery.deploy({ ...cert, delivery: { kind: 'winrm-iis', host: 'win.example.org:5986', target: 'www.example.org', profileId: savedProfile.id } }, auto);
+  assert.equal(psMock.mock.callCount(), 2);
+  const deployStdin = JSON.parse(psMock.mock.calls[1].arguments[3]);
+  assert.equal(deployStdin.kind, 'iis');
+  assert.equal(deployStdin.target, 'www.example.org');
+  assert(deployStdin.pfx && deployStdin.password);
+});
