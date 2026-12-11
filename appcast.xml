@@ -3,14 +3,14 @@
   <channel>
     <title>Certify</title>
     <item>
-      <title>Version 2.1.0</title>
-      <pubDate>Fri, 11 Dec 2026 21:14:44 +0000</pubDate>
-      <sparkle:version>2.1.0</sparkle:version>
-      <sparkle:shortVersionString>2.1.0</sparkle:shortVersionString>
+      <title>Version 3.0.0</title>
+      <pubDate>Fri, 11 Dec 2026 21:39:16 +0000</pubDate>
+      <sparkle:version>3.0.0</sparkle:version>
+      <sparkle:shortVersionString>3.0.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
       <enclosure
-        url="https://github.com/steingmo/certify/releases/download/v2.1.0/Certify.zip"
-        sparkle:edSignature="X7+HQO22xQQtvNuhbIqBAeqJ1+y2LEYFp/NxtXSQPmjiMhQiBv7FsCQ0LPsAu0q3mFlSNrCmD/t3j+3bF9LiAw==" length="97284574"
+        url="https://github.com/steingmo/certify/releases/download/v3.0.0/Certify.zip"
+        sparkle:edSignature="ZuZcDh4Vhoadb3ckEEsHIAsLQ4jVFDEoyyt6K33NNDXwf+cz+VBzzc2WARPtNYvgyMOKULxjAgZC3Td/uJzoCg==" length="97611220"
         type="application/octet-stream"/>
     </item>
   </channel>
