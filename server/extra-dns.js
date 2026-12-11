@@ -14,7 +14,8 @@ function definition(type, label, fields, hint, change = helper) {
 
 function helper(input) {
   return new Promise((resolve, reject) => {
-    const child = spawn(path.join(__dirname, 'certify-dns'), [], {
+    const bin = process.platform === 'win32' ? 'certify-dns.exe' : 'certify-dns';
+    const child = spawn(path.join(__dirname, bin), [], {
       stdio: ['pipe', 'ignore', 'ignore'], timeout: 100000,
     });
     child.on('error', reject);

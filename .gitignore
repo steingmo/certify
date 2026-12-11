@@ -8,3 +8,5 @@ server/node_modules/
 server/data/
 .claude/
 server/certify-dns
+server/certify-dns.exe
+windows/node_modules/

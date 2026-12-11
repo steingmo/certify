@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>Certify</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">Certify</div>
+        <div class="brand-version" id="version-label">v3.1.0</div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="sidebar-footer">
+        <button class="btn btn-ghost btn-sm" id="btn-refresh">Refresh</button>
+        <button class="btn btn-ghost btn-sm" id="btn-updates">Check Updates</button>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <h1 id="page-title">Certificates</h1>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+
+      <main class="content" id="content">
+        <div class="empty">Starting Certify…</div>
+      </main>
+
+      <footer class="feedback hidden" id="feedback"></footer>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal" id="modal"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

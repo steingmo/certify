@@ -5,20 +5,26 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { describe } = require('./files');
 const winrm = require('./winrm');
+const platform = require('./platform');
 
 const isWinrm = (kind) => kind === 'winrm-iis' || kind === 'winrm-rds';
 const usesLogin = (kind) => kind === 'synology' || isWinrm(kind);
+const sshBin = () => platform.sshBinary('ssh');
+const sftpBin = () => platform.sshBinary('sftp');
 
 const sshOptions = ['-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=15'];
 const formats = ['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem'];
 
 function run(bin, args, input = '') {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', 'ignore', 'pipe'],
-      env: { HOME: process.env.HOME, PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } });
+    const env = platform.isWin
+      ? process.env
+      : { HOME: process.env.HOME, PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK };
+    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', 'ignore', 'pipe'], env });
     let diagnostic = '';
+    const base = path.basename(bin).toLowerCase();
     child.stderr.on('data', chunk => {
-      if (!['/usr/bin/ssh', '/usr/bin/sftp'].includes(bin)) return;
+      if (!['ssh', 'sftp', 'ssh.exe', 'sftp.exe'].includes(base)) return;
       const allowed = /permission denied|host key verification failed|connection (refused|timed out)|could not resolve hostname|no such file|configuration file .* test failed|syntax error|previous files restored|rollback needs attention|a password is required/ig;
       const messages = chunk.toString().replace(/configuration file .* test failed/ig, 'configuration file test failed').match(allowed);
       if (messages) diagnostic = (diagnostic + ' ' + messages.join('. ')).slice(-300);
@@ -34,7 +40,7 @@ function validate({ kind, host, target }) {
   if (!kind) return;
   if (kind === 'script') {
     if (!path.isAbsolute(target) || !fs.statSync(target).isFile()) throw new Error('Select a trusted executable.');
-    fs.accessSync(target, fs.constants.X_OK);
+    if (!platform.isWin) fs.accessSync(target, fs.constants.X_OK);
     return;
   }
   if (kind === 'azure') {
@@ -161,7 +167,7 @@ async function preflight(cert, dest, auto, execute = run) {
     return 'Azure vault listing succeeded. Import rights require a live deployment.';
   }
   if (kind === 'sftp') {
-    await execute('/usr/bin/sftp', [...sshOptions, '-b', '-', host], 'cd ' + target + '\npwd\n');
+    await execute(sftpBin(), [...sshOptions, '-b', '-', host], 'cd ' + target + '\npwd\n');
     return 'SFTP directory is accessible. No files were written.';
   }
   let command;
@@ -174,7 +180,7 @@ async function preflight(cert, dest, auto, execute = run) {
       : "Import-Module RemoteDesktop; Get-RDCertificate -Role " + target;
     command = 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ' + Buffer.from("$ErrorActionPreference='Stop'; " + check, 'utf16le').toString('base64');
   }
-  await execute('/usr/bin/ssh', [...sshOptions, host, command]);
+  await execute(sshBin(), [...sshOptions, host, command]);
   return services[kind] ? 'SSH, writable directory and sudo permissions verified.' : 'SSH and Windows target verified. No certificate was written.';
 }
 
@@ -228,22 +234,23 @@ async function deploy(cert, auto, execute = run) {
   if (kind === 'iis' || kind === 'rds') {
     const password = crypto.randomBytes(32).toString('hex');
     const pfx = auto.buildPfx(key.toString(), read('fullchain.pem').toString(), password, cert.domains[0]).toString('base64');
-    return execute('/usr/bin/ssh', [...sshOptions, host, 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ' +
+    return execute(sshBin(), [...sshOptions, host, 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ' +
       Buffer.from(windows, 'utf16le').toString('base64')], JSON.stringify({ kind, target, password, pfx }));
   }
-  if (/["\\\r\n]/.test(dir)) throw new Error('Unsupported character in local SFTP path.');
+  if (/["\r\n]/.test(dir) || (!platform.isWin && /\\/.test(dir))) throw new Error('Unsupported character in local SFTP path.');
+  const sftpDir = platform.isWin ? dir.replace(/\\/g, '/') : dir;
   const suffix = '.' + crypto.randomUUID();
-  const batch = formats.flatMap(f => ['put "' + dir + '/' + f + '" ' + target + '/' + f + suffix,
+  const batch = formats.flatMap(f => ['put "' + sftpDir + '/' + f + '" ' + target + '/' + f + suffix,
     'chmod ' + (f === 'privkey.pem' ? '600' : '644') + ' ' + target + '/' + f + suffix])
     .concat(services[kind] ? [] : formats.map(f => 'rename ' + target + '/' + f + suffix + ' ' + target + '/' + f)).join('\n');
   let muxOpts = [];
-  if (services[kind]) {
+  if (services[kind] && platform.supportsSshMux()) {
     const sockHash = crypto.createHash('sha256').update(host + ':' + suffix).digest('hex').slice(0, 16);
     const controlPath = path.join(require('node:os').tmpdir(), 'certify-ssh-' + sockHash);
     muxOpts = ['-oControlMaster=auto', '-oControlPath=' + controlPath, '-oControlPersist=15'];
   }
-  await execute('/usr/bin/sftp', [...sshOptions, ...muxOpts, '-b', '-', host], batch + '\n');
-  if (services[kind]) await execute('/usr/bin/ssh', [...sshOptions, ...muxOpts, host, activate(kind, target, suffix)]);
+  await execute(sftpBin(), [...sshOptions, ...muxOpts, '-b', '-', host], batch + '\n');
+  if (services[kind]) await execute(sshBin(), [...sshOptions, ...muxOpts, host, activate(kind, target, suffix)]);
 }
 
 function endpoint(address) {

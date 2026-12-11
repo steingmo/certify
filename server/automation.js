@@ -13,7 +13,7 @@ const { atomic, replaceSet } = require('./files');
 const os = require('os');
 const crypto = require('crypto');
 const dns = require('dns');
-const { execFileSync, execFile } = require('child_process');
+const platform = require('./platform');
 let _acme;
 let _forge;
 const getAcme = () => (_acme ||= require('acme-client'));
@@ -88,35 +88,18 @@ function buildPfx(certKeyPem, certChainPem, password, friendlyName) {
   return Buffer.from(forge.asn1.toDer(p12).getBytes(), 'binary');
 }
 
-/* ---------------------------------------------------------- Keychain */
-
-// Secrets go to `security` on stdin (never argv, which other processes can
-// read) and base64-encoded, so no quoting can break the command line.
-const KEYCHAIN_SERVICE = 'Certify';
+/* ---------------------------------------------------------- Keychain / DPAPI */
 
 function keychainSet(account, value) {
-  const b64 = Buffer.from(JSON.stringify(value)).toString('base64');
-  execFileSync('/usr/bin/security', ['-i'], {
-    input: `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${account} -w ${b64}\n`,
-    stdio: ['pipe', 'ignore', 'pipe'],
-  });
+  platform.secretSet(DATA_DIR, account, value);
 }
 
 function keychainGet(account) {
-  try {
-    const out = execFileSync('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account, '-w'], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return JSON.parse(Buffer.from(out.toString().trim(), 'base64').toString());
-  } catch {
-    return null;
-  }
+  return platform.secretGet(DATA_DIR, account);
 }
 
 function keychainDelete(account) {
-  try {
-    execFileSync('/usr/bin/security', ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account], { stdio: 'ignore' });
-  } catch { /* already gone */ }
+  platform.secretDelete(DATA_DIR, account);
 }
 
 /* ------------------------------------------------------------ stores */
@@ -611,124 +594,36 @@ async function renewDue(log = () => {}, timed = false) {
 }
 
 function notify(message) {
-  try {
-    // argv keeps the message out of AppleScript's quoting rules
-    execFileSync('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title "Certify"', '-e', 'end run', message]);
-  } catch { /* notifications are best effort */ }
+  platform.notify(message);
 }
 
 /* ---------------------------------------------------------- schedule */
 
-const AGENT_LABEL = 'com.steingrimosa.certify.renew';
-const AGENT_PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', `${AGENT_LABEL}.plist`);
 let schedulerStatus = { installed: false, error: null };
 
-const xml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-function agentPlist() {
-  const [hour, minute] = state.settings().time.split(':').map(Number);
-  const log = path.join(DATA_DIR, 'renew.log');
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>${AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${xml(process.execPath)}</string>
-    <string>${xml(path.join(__dirname, 'server.js'))}</string>
-    <string>--renew</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict><key>CERTIFY_DATA_DIR</key><string>${xml(DATA_DIR)}</string></dict>
-  <key>StartInterval</key><integer>900</integer>
-  <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>${hour}</integer><key>Minute</key><integer>${minute}</integer></dict>
-  <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>${xml(log)}</string>
-  <key>StandardErrorPath</key><string>${xml(log)}</string>
-</dict>
-</plist>
-`;
+function schedulerWanted() {
+  return listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
 }
 
-/**
- * Installs the daily launchd agent while any certificate auto-renews, and
- * removes it otherwise. Leaves a loaded, unchanged agent alone so a renewal
- * that is running right now is not killed.
- */
 function syncScheduler() {
-  const domain = `gui/${process.getuid()}`;
   if (process.env.CERTIFY_NO_SCHEDULER || process.argv.includes('--renew')) return schedulerStatus;
-  const wanted = listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
-  const loaded = () => {
-    try { execFileSync('/bin/launchctl', ['print', `${domain}/${AGENT_LABEL}`], { stdio: 'ignore' }); return true; } catch { return false; }
-  };
-  try {
-    const plist = agentPlist();
-    const current = fs.existsSync(AGENT_PLIST) ? fs.readFileSync(AGENT_PLIST, 'utf8') : null;
-    if (wanted && current === plist && loaded()) {
-      schedulerStatus = { installed: true, error: null };
-      return schedulerStatus;
-    }
-    if (loaded()) {
-      const job = execFileSync('/bin/launchctl', ['print', domain + '/' + AGENT_LABEL], { encoding: 'utf8' });
-      if (/state = running/.test(job)) throw new Error('A scheduled check is running. Save settings again when it finishes.');
-      execFileSync('/bin/launchctl', ['bootout', `${domain}/${AGENT_LABEL}`], { stdio: 'ignore' });
-    }
-    if (!wanted) {
-      fs.rmSync(AGENT_PLIST, { force: true });
-      schedulerStatus = { installed: false, error: null };
-      return schedulerStatus;
-    }
-    fs.mkdirSync(path.dirname(AGENT_PLIST), { recursive: true });
-    fs.writeFileSync(AGENT_PLIST, plist);
-    execFileSync('/bin/launchctl', ['bootstrap', domain, AGENT_PLIST], { stdio: 'ignore' });
-    schedulerStatus = { installed: true, error: null };
-  } catch (err) {
-    schedulerStatus = { installed: false, error: `Could not install the renewal schedule: ${err.message}` };
-  }
+  schedulerStatus = platform.syncSchedulerSync({
+    dataDir: DATA_DIR,
+    serverScript: path.join(__dirname, 'server.js'),
+    time: state.settings().time,
+    wanted: schedulerWanted(),
+  });
   return schedulerStatus;
 }
 
-function execFileAsync(bin, args) {
-  return new Promise((resolve, reject) => {
-    execFile(bin, args, { encoding: 'utf8' }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
-  });
-}
-
 async function syncSchedulerAsync() {
-  const domain = `gui/${process.getuid()}`;
   if (process.env.CERTIFY_NO_SCHEDULER || process.argv.includes('--renew')) return schedulerStatus;
-  const wanted = listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
-  const loaded = async () => {
-    try { await execFileAsync('/bin/launchctl', ['print', `${domain}/${AGENT_LABEL}`]); return true; } catch { return false; }
-  };
-  try {
-    const plist = agentPlist();
-    const current = fs.existsSync(AGENT_PLIST) ? fs.readFileSync(AGENT_PLIST, 'utf8') : null;
-    const isLoaded = await loaded();
-    if (wanted && current === plist && isLoaded) {
-      schedulerStatus = { installed: true, error: null };
-      return schedulerStatus;
-    }
-    if (isLoaded) {
-      const job = await execFileAsync('/bin/launchctl', ['print', domain + '/' + AGENT_LABEL]);
-      if (/state = running/.test(job)) throw new Error('A scheduled check is running. Save settings again when it finishes.');
-      await execFileAsync('/bin/launchctl', ['bootout', `${domain}/${AGENT_LABEL}`]);
-    }
-    if (!wanted) {
-      fs.rmSync(AGENT_PLIST, { force: true });
-      schedulerStatus = { installed: false, error: null };
-      return schedulerStatus;
-    }
-    fs.mkdirSync(path.dirname(AGENT_PLIST), { recursive: true });
-    fs.writeFileSync(AGENT_PLIST, plist);
-    await execFileAsync('/bin/launchctl', ['bootstrap', domain, AGENT_PLIST]);
-    schedulerStatus = { installed: true, error: null };
-  } catch (err) {
-    schedulerStatus = { installed: false, error: `Could not install the renewal schedule: ${err.message}` };
-  }
+  schedulerStatus = await platform.syncSchedulerAsync({
+    dataDir: DATA_DIR,
+    serverScript: path.join(__dirname, 'server.js'),
+    time: state.settings().time,
+    wanted: schedulerWanted(),
+  });
   return schedulerStatus;
 }
 

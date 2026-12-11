@@ -1,0 +1,89 @@
+name: Build Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing GitHub Release tag (e.g. v3.1.0) to attach Windows EXEs to'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: dns-helper/go.mod
+
+      - name: Build Windows DNS helper (certify-dns.exe)
+        shell: pwsh
+        run: |
+          Push-Location dns-helper
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -ldflags='-s -w' -o ..\server\certify-dns.exe .
+          Pop-Location
+
+      - name: Install backend dependencies & run tests on Windows
+        shell: pwsh
+        run: |
+          Push-Location server
+          npm ci
+          node test-providers.js
+          Pop-Location
+
+      - name: Install production backend dependencies for packaging
+        shell: pwsh
+        run: |
+          Push-Location server
+          npm ci --omit=dev
+          Pop-Location
+
+      - name: Install Windows Electron app dependencies
+        shell: pwsh
+        run: |
+          Push-Location windows
+          npm install
+          Pop-Location
+
+      - name: Build standalone Windows installer & portable EXE
+        shell: pwsh
+        run: |
+          Push-Location windows
+          npm run dist:win
+          Pop-Location
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Certify-Windows-x64
+          path: |
+            build/windows/Certify-Setup-*.exe
+            build/windows/Certify-Portable-*.exe
+            build/windows/latest.yml
+
+      - name: Attach Windows EXEs to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event.inputs.release_tag }}" -ne "") { "${{ github.event.inputs.release_tag }}" } else { "${{ github.ref_name }}" }
+          $files = Get-ChildItem -Path build\windows -Include "Certify-Setup-*.exe","Certify-Portable-*.exe","latest.yml" -Recurse
+          gh release upload $tag $files.FullName --clobber
