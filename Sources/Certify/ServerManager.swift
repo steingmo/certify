@@ -10,6 +10,7 @@ final class ServerManager: ObservableObject {
 
     let token = UUID().uuidString + UUID().uuidString
     private var process: Process?
+    private var stdoutPipe: Pipe?
     private var started = false
 
     func start() {
@@ -36,7 +37,9 @@ final class ServerManager: ObservableObject {
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         let port = Self.findFreePort()
+        let target = URL(string: "http://127.0.0.1:\(port)/")!
 
+        let pipe = Pipe()
         let process = Process()
         process.executableURL = nodeBinary
         process.arguments = [serverScript.path]
@@ -47,40 +50,59 @@ final class ServerManager: ObservableObject {
         environment["CERTIFY_DATA_DIR"] = dataDir.path
         process.environment = environment
         process.currentDirectoryURL = dataDir
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: chunk, encoding: .utf8), text.contains("CERTIFY_READY") {
+                Task { @MainActor [weak self] in
+                    if self?.url == nil { self?.url = target }
+                }
+            }
+        }
 
         do {
             try process.run()
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
             errorMessage = "Could not start the local server: \(error.localizedDescription)"
             return
         }
+        self.stdoutPipe = pipe
         self.process = process
 
-        Task { await waitUntilReady(port: port) }
+        Task { await waitUntilReady(target: target) }
     }
 
     func stop() {
+        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        stdoutPipe = nil
         process?.terminate()
         process = nil
     }
 
-    private func waitUntilReady(port: UInt16) async {
-        let target = URL(string: "http://127.0.0.1:\(port)/")!
-        for _ in 0..<150 {
+    private func waitUntilReady(target: URL) async {
+        // Fast fallback polling in case stdout buffering delays CERTIFY_READY.
+        let delays: [UInt64] = [25_000_000, 40_000_000, 60_000_000, 100_000_000]
+        for attempt in 0..<250 {
+            if url != nil { return }
             if let process, !process.isRunning {
                 errorMessage = "The local server exited unexpectedly."
                 return
             }
             if let (_, response) = try? await URLSession.shared.data(from: target),
                (response as? HTTPURLResponse)?.statusCode == 200 {
-                url = target
+                if url == nil { url = target }
                 return
             }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            try? await Task.sleep(nanoseconds: delays[min(attempt, delays.count - 1)])
         }
-        errorMessage = "Timed out waiting for the local server to start."
+        if url == nil { errorMessage = "Timed out waiting for the local server to start." }
     }
 
     /// Asks the kernel for an unused loopback port.

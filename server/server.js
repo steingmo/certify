@@ -15,11 +15,23 @@
  * — run daily by a launchd agent — renews certificates that are due.
  */
 
+// Fast path for scheduled launchd renewals: skip loading Express entirely.
+if (require.main === module && process.argv.includes('--renew')) {
+  const auto = require('./automation');
+  const log = (line) => console.log(`${new Date().toISOString()} ${line}`);
+  auto.renewDue(log, true).then((results) => {
+    log('Renewals attempted: ' + results.length);
+    process.exit(results.some(r => !r.ok) ? 1 : 0);
+  });
+  return;
+}
+
 const path = require('path');
 const fs = require('fs');
 const dns = require('dns');
 const express = require('express');
-const acme = require('acme-client');
+let _acme;
+const getAcme = () => (_acme ||= require('acme-client'));
 const auto = require('./automation');
 const state = require('./state');
 const { getAccountKey, friendlyError, sanitizeFolderName } = auto;
@@ -85,6 +97,7 @@ app.post('/api/order', async (req, res) => {
   try {
     const { list, email, env, folder } = parsed;
 
+    const acme = getAcme();
     const accountKey = await getAccountKey(env);
     const client = new acme.Client({
       directoryUrl: acme.directory.letsencrypt[env],
@@ -140,8 +153,7 @@ app.get('/api/check-dns', async (req, res) => {
   const resolver = new dns.promises.Resolver();
   resolver.setServers(['1.1.1.1', '8.8.8.8']);
 
-  const results = [];
-  for (const rec of entry.records) {
+  const results = await Promise.all(entry.records.map(async (rec) => {
     let found = rec.status === 'valid';
     let seen = [];
     try {
@@ -151,8 +163,8 @@ app.get('/api/check-dns', async (req, res) => {
     } catch (e) {
       /* NXDOMAIN / no data -> not found yet */
     }
-    results.push({ name: rec.name, value: rec.value, found, seen });
-  }
+    return { name: rec.name, value: rec.value, found, seen };
+  }));
   res.json({ results, allFound: results.every((r) => r.found) });
 });
 
@@ -174,6 +186,7 @@ app.post('/api/issue', async (req, res) => {
       }
 
       // RSA 2048 keeps the resulting PFX importable everywhere (incl. older Windows).
+      const acme = getAcme();
       const [certKey, csr] = await acme.crypto.createCsr(
         { commonName: list[0], altNames: list },
         await acme.crypto.createPrivateRsaKey(2048)
@@ -240,18 +253,39 @@ const issuedResponse = ({ outDir, files, notAfter, notBefore, domains }) => ({ o
 const jobs = new Map();
 function startJob(work) {
   const id = String(orderSeq++);
-  const job = { status: 'running', log: [], result: null, error: null };
+  const job = { status: 'running', log: [], result: null, error: null, listeners: new Set() };
+  const notifyListeners = () => {
+    const payload = JSON.stringify({ status: job.status, log: job.log, result: job.result, error: job.error });
+    for (const res of job.listeners) {
+      try { res.write(`data: ${payload}\n\n`); if (job.status !== 'running') res.end(); } catch {}
+    }
+    if (job.status !== 'running') job.listeners.clear();
+  };
   jobs.set(id, job);
-  work((line) => job.log.push(line))
-    .then((result) => Object.assign(job, { status: 'done', result }))
-    .catch((err) => Object.assign(job, { status: 'error', error: friendlyError(err) }))
+  work((line) => { job.log.push(line); notifyListeners(); })
+    .then((result) => { Object.assign(job, { status: 'done', result }); notifyListeners(); })
+    .catch((err) => { Object.assign(job, { status: 'error', error: friendlyError(err) }); notifyListeners(); })
     .finally(() => setTimeout(() => jobs.delete(id), 3600000).unref());
   return id;
 }
 
 app.get('/api/jobs/:id', (req, res) => {
   const job = jobs.get(req.params.id);
-  job ? res.json(job) : res.status(404).json({ error: 'Job not found.' });
+  job ? res.json({ status: job.status, log: job.log, result: job.result, error: job.error }) : res.status(404).json({ error: 'Job not found.' });
+});
+
+app.get('/api/jobs/:id/stream', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: 'Job not found.' });
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  const payload = JSON.stringify({ status: job.status, log: job.log, result: job.result, error: job.error });
+  res.write(`data: ${payload}\n\n`);
+  if (job.status !== 'running') return res.end();
+  job.listeners.add(res);
+  req.on('close', () => job.listeners.delete(res));
 });
 
 /* ------------------------------------------------- DNS provider accounts */
@@ -295,15 +329,25 @@ app.post('/api/auto-issue', (req, res) => {
 
 /* ------------------------------------------------ managed certificates */
 
+function serializeCertificates(providers = auto.listProviders()) {
+  const byId = new Map(providers.map((p) => [p.id, p.name]));
+  return auto.listCertificates().map((c) => {
+    const info = auto.certificateInfo(c);
+    return {
+      ...c,
+      destinations: auto.destinations(c),
+      outDir: auto.directory(c),
+      due: auto.isDue(info),
+      provider: byId.get(c.providerId) || (c.providerId ? 'Missing provider' : 'Manual'),
+      ...info,
+    };
+  });
+}
+
 app.get('/api/certificates', (req, res) => {
-  const providers = auto.listProviders();
   res.json({
     scheduler: auto.getSchedulerStatus(),
-    certificates: auto.listCertificates().map((c) => ({
-      ...c, destinations: auto.destinations(c), outDir: auto.directory(c), due: auto.isDue(auto.certificateInfo(c)),
-      provider: (providers.find((p) => p.id === c.providerId) || {}).name || (c.providerId ? 'Missing provider' : 'Manual'),
-      ...auto.certificateInfo(c),
-    })),
+    certificates: serializeCertificates(),
   });
 });
 
@@ -327,24 +371,17 @@ app.delete('/api/certificates/:id', async (req, res) => {
 
 /* --------------------------------------------------------------- start */
 
-if (token) require('./native')(app, auto, startJob);
+if (token) require('./native')(app, auto, startJob, serializeCertificates);
 app.use((err, req, res, next) => res.status(400).json({ error: friendlyError(err) }));
 
 if (require.main !== module) {
   module.exports = { app, parseRequest };
-} else if (process.argv.includes('--renew')) {
-  // Run by the launchd agent: renew what's due, notify, exit.
-  const log = (line) => console.log(`${new Date().toISOString()} ${line}`);
-  auto.renewDue(log, true).then((results) => {
-    log('Renewals attempted: ' + results.length);
-    process.exit(results.some(r => !r.ok) ? 1 : 0);
-  });
 } else {
   const PORT = process.env.PORT || 8443;
   app.listen(PORT, '127.0.0.1', () => {
-    console.log(`Certify running at http://127.0.0.1:${PORT}`);
+    console.log(`CERTIFY_READY http://127.0.0.1:${PORT}`);
+    setImmediate(() => auto.syncSchedulerAsync());
   });
-  auto.syncScheduler();
   // If the app is killed (not quit), it can't stop us: exit once reparented.
   const parent = process.ppid;
   setInterval(() => process.ppid !== parent && process.exit(0), 5000).unref();

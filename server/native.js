@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const acme = require('acme-client');
+let _acme;
+const getAcme = () => (_acme ||= require('acme-client'));
 const state = require('./state');
 function parseDays(text) {
   if (!text?.trim()) return [];
@@ -15,9 +16,24 @@ function parseDays(text) {
 const files = require('./files');
 const delivery = require('./delivery');
 
-module.exports = function native(app, auto, startJob) {
+module.exports = function native(app, auto, startJob, serializeCertificates) {
+  const providerTypes = Object.entries(auto.dnsProviders).map(([type, p]) => ({ type, label: p.label, hint: p.hint, fields: p.fields }));
+  app.get('/api/bootstrap', (req, res) => {
+    const providers = auto.listProviders();
+    res.json({
+      profiles: state.profiles(),
+      schedule: state.settings(),
+      providers,
+      types: providerTypes,
+      scheduler: auto.getSchedulerStatus(),
+      certificates: serializeCertificates ? serializeCertificates(providers) : [],
+    });
+  });
   app.get('/api/control', (req, res) => res.json({ profiles: state.profiles(), schedule: state.settings() }));
-  app.get('/api/activity', (req, res) => res.json({ events: state.activity() }));
+  app.get('/api/activity', (req, res) => {
+    const limit = Number(req.query.limit);
+    res.json({ events: state.activity(Number.isInteger(limit) && limit > 0 ? limit : 500) });
+  });
   app.post('/api/profiles', (req, res) => {
     state.profile(req.body, auto);
     res.json({ ok: true });
@@ -142,6 +158,7 @@ module.exports = function native(app, auto, startJob) {
           }) });
         case 'revoke': {
           if (!['production', 'staging'].includes(cert.env) || cert.revoked) throw new Error('Cannot revoke this certificate.');
+          const acme = getAcme();
           const client = new acme.Client({ directoryUrl: acme.directory.letsencrypt[cert.env], accountKey: await auto.getAccountKey(cert.env) });
           await client.createAccount({ onlyReturnExisting: true });
           await client.revokeCertificate(read());

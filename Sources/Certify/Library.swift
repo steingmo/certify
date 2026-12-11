@@ -14,6 +14,11 @@ extension Dictionary where Key == String, Value == Any {
 
 struct Certificate: Identifiable {
     let data: JSON
+    let parsedExpiry: Date?
+    init(data: JSON) {
+        self.data = data
+        self.parsedExpiry = ISO8601DateFormatter.withMilliseconds.date(from: data.string("notAfter"))
+    }
     var id: String { data.string("id") }
     var domains: [String] { data["domains"] as? [String] ?? [] }
     var name: String { domains.first ?? "Unknown" }
@@ -25,9 +30,7 @@ struct Certificate: Identifiable {
         }
     }
     var days: Int? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: data.string("notAfter")).map { Int(ceil($0.timeIntervalSinceNow / 86400)) }
+        parsedExpiry.map { Int(ceil($0.timeIntervalSinceNow / 86400)) }
     }
     var status: String {
         if data.flag("revoked") { return "Revoked" }
@@ -90,10 +93,10 @@ final class Library: ObservableObject {
         page = .tools
     }
     var server: ServerManager?
+    private var lastRefreshed: Date?
     var attention: Int { certificates.filter { $0.status != "Healthy" }.count }
 
-    @discardableResult
-    func api(_ route: String, _ body: JSON? = nil, method: String? = nil) async throws -> JSON {
+    private func makeRequest(_ route: String, _ body: JSON? = nil, method: String? = nil) throws -> URLRequest {
         guard let server, let base = server.url, let url = URL(string: "api/" + route, relativeTo: base) else {
             throw APIError(message: "Server unavailable.")
         }
@@ -104,19 +107,53 @@ final class Library: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        return request
+    }
+
+    private func streamJob(_ job: String, route: String) async throws -> JSON? {
+        var request = try makeRequest("jobs/" + job + "/stream")
+        request.timeoutInterval = 900
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        var lastBatchRefresh = Date.distantPast
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data: ") else { continue }
+            guard let raw = line.dropFirst(6).data(using: .utf8),
+                  let state = try? JSONSerialization.jsonObject(with: raw) as? JSON else { continue }
+            progress = (state["log"] as? [String])?.last ?? "Working…"
+            if route.hasSuffix("/batch") {
+                activeTarget = (state["log"] as? [String] ?? []).last { $0.hasPrefix("Deploying to ") || $0.hasPrefix("Checking ") } ?? ""
+                if state.string("status") == "running" && Date().timeIntervalSince(lastBatchRefresh) >= 1.5 {
+                    lastBatchRefresh = Date()
+                    try? await refresh(force: true)
+                }
+            }
+            if state.string("status") == "error" { throw APIError(message: state.string("error")) }
+            if state.string("status") == "done" { return state["result"] as? JSON ?? [:] }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func api(_ route: String, _ body: JSON? = nil, method: String? = nil) async throws -> JSON {
+        let request = try makeRequest(route, body, method: method)
         let (data, response) = try await URLSession.shared.data(for: request)
         let result = try JSONSerialization.jsonObject(with: data) as? JSON ?? [:]
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw APIError(message: result.string("error"))
         }
         if let job = result["jobId"] as? String {
+            if let streamed = try await streamJob(job, route: route) {
+                return streamed
+            }
+            // Fallback polling if SSE stream closed early.
             while true {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
+                try await Task.sleep(nanoseconds: 500_000_000)
                 let state = try await api("jobs/" + job)
                 progress = (state["log"] as? [String])?.last ?? "Working…"
                 if route.hasSuffix("/batch") {
                     activeTarget = (state["log"] as? [String] ?? []).last { $0.hasPrefix("Deploying to ") || $0.hasPrefix("Checking ") } ?? ""
-                    if state.string("status") == "running" { try await refresh() }
+                    if state.string("status") == "running" { try await refresh(force: true) }
                 }
                 if state.string("status") == "error" { throw APIError(message: state.string("error")) }
                 if state.string("status") == "done" { return state["result"] as? JSON ?? [:] }
@@ -125,18 +162,25 @@ final class Library: ObservableObject {
         return result
     }
 
-    func refresh() async throws {
-        let control = try await api("control")
-        profiles = control.rows("profiles")
-        schedule = control["schedule"] as? JSON ?? [:]
-        if page == .activity { events = try await api("activity").rows("events") }
-        let dns = try await api("providers")
-        providers = dns.rows("providers")
-        types = dns.rows("types")
-        let result = try await api("certificates")
-        let schedule = result["scheduler"] as? JSON ?? [:]
-        scheduler = schedule.string("error")
-        certificates = result.rows("certificates").map(Certificate.init).sorted { ($0.days ?? -1) < ($1.days ?? -1) }
+    func refresh(force: Bool = true) async throws {
+        if !force, let lastRefreshed, Date().timeIntervalSince(lastRefreshed) < 3 {
+            if page == .activity {
+                events = try await api("activity?limit=500").rows("events")
+            }
+            return
+        }
+        async let bootstrapReq = api("bootstrap")
+        async let activityReq: JSON? = page == .activity ? api("activity?limit=500") : nil
+        let (bootstrap, activity) = try await (bootstrapReq, activityReq)
+        profiles = bootstrap.rows("profiles")
+        schedule = bootstrap["schedule"] as? JSON ?? [:]
+        providers = bootstrap.rows("providers")
+        types = bootstrap.rows("types")
+        let sched = bootstrap["scheduler"] as? JSON ?? [:]
+        scheduler = sched.string("error")
+        certificates = bootstrap.rows("certificates").map(Certificate.init).sorted { ($0.days ?? -1) < ($1.days ?? -1) }
+        if let activity { events = activity.rows("events") }
+        lastRefreshed = Date()
     }
 
     func perform(_ title: String, _ operation: @escaping @MainActor () async throws -> Void) {

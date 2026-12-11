@@ -90,20 +90,22 @@ struct Workspace: View {
                     case .alerts: NotificationsView()
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                 .disabled(library.busy && ![Page.dashboard, .calendar, .activity].contains(library.page ?? .dashboard))
                 Feedback()
             }.navigationTitle(library.page?.rawValue ?? "Certify")
         }
-        .disabled(library.busy)
         .sheet(item: $library.selection) { cert in
             CertificateView(initial: cert).environmentObject(library).modifier(Errors(inSheet: true))
         }
         .modifier(Errors())
         .task(id: library.page) {
+            var first = true
             while !Task.isCancelled {
                 if !library.busy {
-                    do { try await library.refresh() }
+                    do { try await library.refresh(force: !first) }
                     catch { if !Task.isCancelled { library.error = error.localizedDescription } }
                 }
+                first = false
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
         }

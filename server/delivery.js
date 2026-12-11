@@ -203,8 +203,14 @@ async function deploy(cert, auto, execute = run) {
   const batch = formats.flatMap(f => ['put "' + dir + '/' + f + '" ' + target + '/' + f + suffix,
     'chmod ' + (f === 'privkey.pem' ? '600' : '644') + ' ' + target + '/' + f + suffix])
     .concat(services[kind] ? [] : formats.map(f => 'rename ' + target + '/' + f + suffix + ' ' + target + '/' + f)).join('\n');
-  await execute('/usr/bin/sftp', [...sshOptions, '-b', '-', host], batch + '\n');
-  if (services[kind]) await execute('/usr/bin/ssh', [...sshOptions, host, activate(kind, target, suffix)]);
+  let muxOpts = [];
+  if (services[kind]) {
+    const sockHash = crypto.createHash('sha256').update(host + ':' + suffix).digest('hex').slice(0, 16);
+    const controlPath = path.join(require('node:os').tmpdir(), 'certify-ssh-' + sockHash);
+    muxOpts = ['-oControlMaster=auto', '-oControlPath=' + controlPath, '-oControlPersist=15'];
+  }
+  await execute('/usr/bin/sftp', [...sshOptions, ...muxOpts, '-b', '-', host], batch + '\n');
+  if (services[kind]) await execute('/usr/bin/ssh', [...sshOptions, ...muxOpts, host, activate(kind, target, suffix)]);
 }
 
 function endpoint(address) {

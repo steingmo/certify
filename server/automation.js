@@ -13,9 +13,11 @@ const { atomic, replaceSet } = require('./files');
 const os = require('os');
 const crypto = require('crypto');
 const dns = require('dns');
-const { execFileSync } = require('child_process');
-const acme = require('acme-client');
-const forge = require('node-forge');
+const { execFileSync, execFile } = require('child_process');
+let _acme;
+let _forge;
+const getAcme = () => (_acme ||= require('acme-client'));
+const getForge = () => (_forge ||= require('node-forge'));
 const { providers: dnsProviders, findZone, publicResolver } = require('./dns-providers');
 
 const DATA_DIR = process.env.CERTIFY_DATA_DIR || path.join(__dirname, 'data');
@@ -31,7 +33,7 @@ const sanitizeFolderName = (domain) => baseDomain(domain).replace(/[^a-zA-Z0-9.\
 async function getAccountKey(env) {
   const keyPath = path.join(DATA_DIR, `account-${env}.pem`);
   if (fs.existsSync(keyPath)) return fs.readFileSync(keyPath);
-  const key = await acme.crypto.createPrivateRsaKey(2048);
+  const key = await getAcme().crypto.createPrivateRsaKey(2048);
   try { fs.writeFileSync(keyPath, key, { mode: 0o600, flag: 'wx' }); }
   catch (err) {
     if (err.code === 'EEXIST') return fs.readFileSync(keyPath);
@@ -52,6 +54,7 @@ function friendlyError(err) {
 
 /** Writes certbot-style PEM files and returns what the UI shows. */
 function writeCertFiles(folder, domains, certKey, certChainPem) {
+  const acme = getAcme();
   const chainParts = acme.crypto.splitPemChain(certChainPem);
   const outDir = path.join(folder, sanitizeFolderName(domains[0]));
   const leaf = new crypto.X509Certificate(chainParts[0]);
@@ -77,6 +80,8 @@ function writeCertFiles(folder, domains, certKey, certChainPem) {
 
 /** Password-protected PKCS#12; 3DES/SHA1 for import on older Windows Server/RDS/IIS. */
 function buildPfx(certKeyPem, certChainPem, password, friendlyName) {
+  const forge = getForge();
+  const acme = getAcme();
   const privateKey = forge.pki.privateKeyFromPem(certKeyPem);
   const certs = acme.crypto.splitPemChain(certChainPem).map((p) => forge.pki.certificateFromPem(p));
   const p12 = forge.pkcs12.toPkcs12Asn1(privateKey, certs, password, { algorithm: '3des', friendlyName });
@@ -205,12 +210,26 @@ function rememberPfxPassword(certificateId, password) {
   updateCertificate(certificateId, { pfx: true });
 }
 
-/** Reads validity from the PEM on disk, so replaced files are respected. */
+/** Reads validity from the PEM on disk, caching by mtime+size so unchanged certs aren't re-parsed. */
+const certInfoCache = new Map();
 function certificateInfo(cert) {
   try {
-    const pem = fs.readFileSync(path.join(cert.folder, sanitizeFolderName(cert.domains[0]), 'cert.pem'));
-    const info = acme.crypto.readCertificateInfo(pem);
-    return { notBefore: info.notBefore, notAfter: info.notAfter, fingerprint: new crypto.X509Certificate(pem).fingerprint256 };
+    const file = path.join(cert.folder, sanitizeFolderName(cert.domains[0]), 'cert.pem');
+    const stat = fs.statSync(file);
+    const cached = certInfoCache.get(file);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.info;
+    }
+    const pem = fs.readFileSync(file);
+    const x509 = new crypto.X509Certificate(pem);
+    const info = {
+      notBefore: new Date(x509.validFrom),
+      notAfter: new Date(x509.validTo),
+      fingerprint: x509.fingerprint256,
+    };
+    if (certInfoCache.size > 500) certInfoCache.clear();
+    certInfoCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, info });
+    return info;
   } catch {
     return null;
   }
@@ -241,14 +260,16 @@ async function waitForTxt(fqdn, value, zone, log) {
   const ips = (await Promise.all(nsNames.map((n) => publicResolver.resolve4(n).catch(() => [])))).flat();
   if (!ips.length) throw new Error(`Could not resolve the name servers of ${zone}.`);
   log(`Waiting for ${fqdn} on ${nsNames.length} name servers…`);
-  for (let attempt = 0; attempt < 60; attempt++) { // 10 minutes
+  const deadline = Date.now() + 600_000; // 10 minutes
+  const backoff = [2000, 3000, 5000, 8000, 10_000];
+  for (let attempt = 0; Date.now() < deadline; attempt++) {
     const seen = await Promise.all(ips.map(async (ip) => {
       const r = new dns.promises.Resolver({ timeout: 3000, tries: 1 });
       r.setServers([ip]);
       try { return (await r.resolveTxt(fqdn)).some((chunks) => chunks.join('') === value); } catch { return false; }
     }));
     if (seen.every(Boolean)) return;
-    await sleep(10_000);
+    await sleep(backoff[Math.min(attempt, backoff.length - 1)]);
   }
   throw new Error(`The TXT record ${fqdn} did not appear on all name servers within 10 minutes.`);
 }
@@ -261,6 +282,7 @@ async function issueWithProvider({ domains, email, env, folder, providerId }, lo
   if (!secrets) throw new Error(`The API credentials for "${account.name}" are missing from the Keychain.`);
   const cfg = { ...account.config, ...secrets };
 
+  const acme = getAcme();
   const client = new acme.Client({ directoryUrl: acme.directory.letsencrypt[env], accountKey: await getAccountKey(env) });
   // RSA 2048 keeps the resulting PFX importable everywhere (incl. older Windows).
   const [certKey, csr] = await acme.crypto.createCsr({ commonName: domains[0], altNames: domains }, await acme.crypto.createPrivateRsaKey(2048));
@@ -409,39 +431,45 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
   const fingerprint = certificateInfo(cert)?.fingerprint;
   if (!fingerprint) throw new Error('Certificate is missing.');
   const errors = [];
-  for (const dest of selected) {
-    const name = (dest.host || dest.target || dest.kind) + (dest.host && dest.target ? ' · ' + dest.target : '');
-    const next = { ...dest, verified: null };
-    const onlyCheck = verify || (retry && dest.fingerprint === fingerprint && dest.endpoint);
-    log((onlyCheck ? 'Checking ' : 'Deploying to ') + name);
-    if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
-    try {
-      if (!onlyCheck) {
-        await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]),
-          () => delivery.deploy({ ...cert, delivery: dest }, module.exports), 120000);
-        next.lastRun = new Date().toISOString();
-        next.fingerprint = fingerprint;
+  const concurrency = Math.min(4, selected.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < selected.length) {
+      const dest = selected[cursor++];
+      const name = (dest.host || dest.target || dest.kind) + (dest.host && dest.target ? ' · ' + dest.target : '');
+      const next = { ...dest, verified: null };
+      const onlyCheck = verify || (retry && dest.fingerprint === fingerprint && dest.endpoint);
+      log((onlyCheck ? 'Checking ' : 'Deploying to ') + name);
+      if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
+      try {
+        if (!onlyCheck) {
+          await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]),
+            () => delivery.deploy({ ...cert, delivery: dest }, module.exports), 120000);
+          next.lastRun = new Date().toISOString();
+          next.fingerprint = fingerprint;
+        }
+        if (dest.endpoint) {
+          log('Checking TLS at ' + dest.endpoint);
+          await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : 3);
+          next.verified = fingerprint;
+          next.checkedAt = new Date().toISOString();
+        } else if (onlyCheck) throw new Error('Set a TLS address first.');
+        next.error = null;
+        next.retry = null;
+      } catch (err) {
+        next.error = friendlyError(err);
+        if (onlyCheck || next.fingerprint === fingerprint) next.checkedAt = new Date().toISOString();
+        errors.push(name + ' — ' + next.error);
+        if (automatic && (dest.kind !== 'script' || dest.retryScript)) next.retry = retryState(retry ? dest.retry : null, fingerprint);
+        else if (!onlyCheck) next.retry = null;
       }
-      if (dest.endpoint) {
-        log('Checking TLS at ' + dest.endpoint);
-        await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : 3);
-        next.verified = fingerprint;
-        next.checkedAt = new Date().toISOString();
-      } else if (onlyCheck) throw new Error('Set a TLS address first.');
-      next.error = null;
-      next.retry = null;
-    } catch (err) {
-      next.error = friendlyError(err);
-      if (onlyCheck || next.fingerprint === fingerprint) next.checkedAt = new Date().toISOString();
-      errors.push(name + ' — ' + next.error);
-      if (automatic && (dest.kind !== 'script' || dest.retryScript)) next.retry = retryState(retry ? dest.retry : null, fingerprint);
-      else if (!onlyCheck) next.retry = null;
+      rows[rows.findIndex(d => d.id === dest.id)] = next;
+      record(cert.id, (onlyCheck ? 'Verify' : 'Deploy') + ' · ' + name, next.error, deliveryFields(rows),
+        [fingerprint, next.verified ? 'Verified live' : '', next.retry?.at ? 'Retry ' + next.retry.at : ''].filter(Boolean).join(' · '));
+      log(name + (next.error ? ' — ' + next.error : next.verified ? ' — Verified live' : ' — Deployed'));
     }
-    rows[rows.findIndex(d => d.id === dest.id)] = next;
-    record(cert.id, (onlyCheck ? 'Verify' : 'Deploy') + ' · ' + name, next.error, deliveryFields(rows),
-      [fingerprint, next.verified ? 'Verified live' : '', next.retry?.at ? 'Retry ' + next.retry.at : ''].filter(Boolean).join(' · '));
-    log(name + (next.error ? ' — ' + next.error : next.verified ? ' — Verified live' : ' — Deployed'));
   }
+  await Promise.all(Array.from({ length: concurrency }, worker));
   if (errors.length) throw new Error(errors.join(' · '));
 }
 
@@ -660,6 +688,47 @@ function syncScheduler() {
   return schedulerStatus;
 }
 
+function execFileAsync(bin, args) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { encoding: 'utf8' }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
+}
+
+async function syncSchedulerAsync() {
+  const domain = `gui/${process.getuid()}`;
+  if (process.env.CERTIFY_NO_SCHEDULER || process.argv.includes('--renew')) return schedulerStatus;
+  const wanted = listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
+  const loaded = async () => {
+    try { await execFileAsync('/bin/launchctl', ['print', `${domain}/${AGENT_LABEL}`]); return true; } catch { return false; }
+  };
+  try {
+    const plist = agentPlist();
+    const current = fs.existsSync(AGENT_PLIST) ? fs.readFileSync(AGENT_PLIST, 'utf8') : null;
+    const isLoaded = await loaded();
+    if (wanted && current === plist && isLoaded) {
+      schedulerStatus = { installed: true, error: null };
+      return schedulerStatus;
+    }
+    if (isLoaded) {
+      const job = await execFileAsync('/bin/launchctl', ['print', domain + '/' + AGENT_LABEL]);
+      if (/state = running/.test(job)) throw new Error('A scheduled check is running. Save settings again when it finishes.');
+      await execFileAsync('/bin/launchctl', ['bootout', `${domain}/${AGENT_LABEL}`]);
+    }
+    if (!wanted) {
+      fs.rmSync(AGENT_PLIST, { force: true });
+      schedulerStatus = { installed: false, error: null };
+      return schedulerStatus;
+    }
+    fs.mkdirSync(path.dirname(AGENT_PLIST), { recursive: true });
+    fs.writeFileSync(AGENT_PLIST, plist);
+    await execFileAsync('/bin/launchctl', ['bootstrap', domain, AGENT_PLIST]);
+    schedulerStatus = { installed: true, error: null };
+  } catch (err) {
+    schedulerStatus = { installed: false, error: `Could not install the renewal schedule: ${err.message}` };
+  }
+  return schedulerStatus;
+}
+
 module.exports = {
   DATA_DIR, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
@@ -681,5 +750,6 @@ module.exports = {
   renewDue, deliver, destinations, configureDestination, checkRemote, exportPfx,
   notify,
   syncScheduler,
+  syncSchedulerAsync,
   getSchedulerStatus: () => schedulerStatus,
 };

@@ -50,14 +50,34 @@ function read(file, fallback = []) {
 function write(file, data) {
   atomic(path.join(root, file), JSON.stringify(data, null, 2) + '\n');
 }
-function audit(action, domain = '', error = null, detail = '') {
-  const entry = { at: new Date().toISOString(), action, domain, error, detail };
-  fs.appendFileSync(path.join(root, 'activity.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 });
+let auditCount = 0;
+const ACTIVITY_MAX_LINES = 2000;
+const ACTIVITY_TRIM_AT = 2500;
+
+function trimActivity(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    const lines = raw.trim().split('\n');
+    if (lines.length > ACTIVITY_TRIM_AT) {
+      atomic(file, lines.slice(-ACTIVITY_MAX_LINES).join('\n') + '\n');
+    }
+  } catch { /* best effort */ }
 }
-function activity() {
+
+function audit(action, domain = '', error = null, detail = '') {
+  const file = path.join(root, 'activity.jsonl');
+  const entry = { at: new Date().toISOString(), action, domain, error, detail };
+  fs.appendFileSync(file, JSON.stringify(entry) + '\n', { mode: 0o600 });
+  if (++auditCount % 50 === 0) trimActivity(file);
+}
+function activity(limit = 500) {
   const file = path.join(root, 'activity.jsonl');
   if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').trim().split('\n').reverse().flatMap(line => {
+  const raw = fs.readFileSync(file, 'utf8').trim();
+  if (!raw) return [];
+  const lines = raw.split('\n');
+  const slice = limit > 0 && lines.length > limit ? lines.slice(-limit) : lines;
+  return slice.reverse().flatMap(line => {
     try { return [JSON.parse(line)]; } catch { return []; }
   });
 }

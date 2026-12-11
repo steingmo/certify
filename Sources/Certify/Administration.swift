@@ -1,7 +1,7 @@
 import SwiftUI
 
 extension Certificate {
-    var expiry: Date? { ISO8601DateFormatter.withMilliseconds.date(from: data.string("notAfter")) }
+    var expiry: Date? { parsedExpiry }
     var failures: [JSON] { destinations.filter { !$0.string("error").isEmpty } }
     var verifiable: [JSON] { destinations.filter { !$0.string("endpoint").isEmpty } }
 

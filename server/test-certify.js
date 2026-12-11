@@ -458,3 +458,37 @@ test('desktop batch API verifies each live endpoint and does not resend keys', a
   await post('settings', { action: 'schedule', time: '09:41', reminders: '7, 30, 7' });
   assert.deepEqual((await get('control')).schedule, { time: '09:41', reminders: [30, 7] });
 });
+
+test('bootstrap endpoint, SSE job stream, parallel rollout and activity limit', async t => {
+  const folder = path.join(root, 'perf');
+  auto.writeCertFiles(folder, domains, key, pem);
+  const destinations = ['a', 'b', 'c', 'd'].map(id => ({ id, host: id + '.example.org', kind: 'sftp', target: '/srv' }));
+  const current = auto.addCertificate({ ...cert, folder, destinations });
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  t.mock.method(delivery, 'deploy', async () => {
+    inFlight++;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    inFlight--;
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const headers = { Authorization: 'Bearer ' + process.env.CERTIFY_SESSION, 'Content-Type': 'application/json' };
+  const bootstrap = await (await fetch(base + 'bootstrap', { headers })).json();
+  assert(Array.isArray(bootstrap.certificates) && Array.isArray(bootstrap.types) && bootstrap.schedule);
+  assert(bootstrap.certificates.some(c => c.id === current.id));
+
+  const { jobId } = await (await fetch(base + 'manage/' + current.id + '/batch', {
+    headers, method: 'POST', body: JSON.stringify({ ids: ['a', 'b', 'c', 'd'] }),
+  })).json();
+  const streamText = await (await fetch(base + 'jobs/' + jobId + '/stream', { headers })).text();
+  const frames = streamText.trim().split('\n\n').map(f => JSON.parse(f.replace(/^data:\s*/, '')));
+  assert.equal(frames.at(-1).status, 'done');
+  assert(maxConcurrent >= 2, 'expected concurrent deployments, got ' + maxConcurrent);
+
+  const limited = await (await fetch(base + 'activity?limit=2', { headers })).json();
+  assert.equal(limited.events.length, 2);
+});
