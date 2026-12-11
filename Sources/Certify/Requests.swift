@@ -49,17 +49,16 @@ struct RequestView: View {
         Form {
             if order.isEmpty {
                 Section("Certificate details") {
-                    TextField("Domains", text: $domains, prompt: Text("example.com\n*.example.com"), axis: .vertical)
-                        .lineLimit(3...8)
+                    FormInput("Domains", text: $domains, hint: "example.com\n*.example.com", multiline: true)
                     Text("Enter one domain per line. The first names the output folder.").foregroundStyle(.secondary)
-                    TextField("Contact email", text: $email)
+                    FormInput("Contact email", text: $email, hint: "admin@example.com")
                     Picker("Let’s Encrypt", selection: $environment) {
                         Text("Staging").tag("staging")
                         Text("Production").tag("production")
                     }.pickerStyle(.segmented)
                     if environment == "staging" { Text("Test certificates are untrusted and saved under .staging.").foregroundStyle(.secondary) }
                     HStack {
-                        TextField("Save folder", text: $folder, prompt: Text("Application Support/Certify/certs"))
+                        FormInput("Save folder", text: $folder, hint: "Application Support/Certify/certs")
                         Button("Choose…") { if let path = chooseFile(folder: true) { folder = path } }
                     }
                 }
@@ -145,7 +144,7 @@ struct ProvidersView: View {
                     }
                 }
                 if !library.providers.isEmpty {
-                    TextField("Test domain", text: $domain, prompt: Text("example.com"))
+                    FormInput("Test domain", text: $domain, hint: "example.com")
                     Text("Test creates and removes a temporary TXT record.").foregroundStyle(.secondary)
                 }
             }
@@ -155,13 +154,12 @@ struct ProvidersView: View {
                         Text(library.types[i].string("label")).tag(library.types[i].string("type"))
                     }
                 }.onChange(of: type) { _ in values = [:] }
-                TextField("Account name", text: $name, prompt: Text(definition.string("label")))
+                FormInput("Account name", text: $name, hint: definition.string("label"))
                 if !definition.string("hint").isEmpty { Text(definition.string("hint")).foregroundStyle(.secondary) }
                 ForEach(definition.rows("fields").indices, id: \.self) { i in
                     let field = definition.rows("fields")[i]
                     let binding = $values.field(field.string("key"))
-                    if field.flag("secret") { SecureField(field.string("label"), text: binding) }
-                    else { TextField(field.string("label"), text: binding) }
+                    FormInput(field.string("label"), text: binding, hint: "Enter " + field.string("label"), secure: field.flag("secret"))
                 }
                 Button("Save account") {
                     library.perform("Saving to Keychain…") {

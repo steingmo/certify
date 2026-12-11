@@ -73,6 +73,7 @@ struct Workspace: View {
                     switch library.page ?? .dashboard {
                     case .dashboard: Dashboard()
                     case .request: RequestView()
+                    case .deployments: DeploymentsView()
                     case .providers: ProvidersView()
                     case .tools: ToolsView()
                     case .alerts: NotificationsView()
@@ -128,7 +129,7 @@ struct Dashboard: View {
                     Text(library.certificates.isEmpty ? "No certificates yet" : "No matching certificates").font(.title2.bold())
                     if library.certificates.isEmpty {
                         Text("Request a certificate or import an existing PEM or PFX file.").foregroundStyle(.secondary)
-                        Button("Import a certificate…") { library.page = .tools }
+                        Button("Import a certificate…") { library.showImport() }
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {

@@ -268,3 +268,53 @@ test('manual issuance, staging test and revocation use separate ACME actions', a
   assert(current().revoked);
   assert.deepEqual(calls, ['validated', 'tested', 'revoked']);
 });
+
+test('legacy destination survives adding a second server, partial delivery and individual retry', async t => {
+  const saved = auto.addCertificate({ ...cert, providerId: 'example', autoRenew: true,
+    delivery: { kind: 'sftp', host: 'admin@one.example', target: '/srv/certs' } });
+  const current = () => auto.listCertificates().find(c => c.id === saved.id);
+  const rows = () => auto.destinations(current());
+  const second = { kind: 'nginx', host: 'two.example', target: '/srv/tls' };
+  auto.configureDestination(saved, second);
+  assert.equal(rows().length, 2);
+  assert.equal(rows()[0].host, 'admin@one.example');
+  assert.throws(() => auto.configureDestination(current(), second), /already exists/);
+  const calls = [];
+  t.mock.method(delivery, 'deploy', async c => {
+    calls.push(c.delivery.host);
+    if (calls.length === 1) throw new Error('Unavailable');
+  });
+  await assert.rejects(auto.deliver(current()), /Unavailable/);
+  assert.deepEqual(calls, ['admin@one.example', 'two.example']);
+  assert.equal(rows()[0].error, 'Unavailable');
+  assert.equal(rows()[1].error, null);
+  assert(rows()[1].lastRun);
+  await auto.deliver(current(), rows()[0].id);
+  assert.equal(calls.length, 3);
+  assert.equal(current().deploymentError, null);
+  auto.configureDestination(current(), { ...second, destinationId: rows()[1].id, host: 'new.example' });
+  assert.equal(rows()[1].host, 'new.example');
+  assert(!rows()[1].lastRun);
+  auto.configureDestination(current(), { destinationId: 'legacy' }, true);
+  assert.equal(rows().length, 1);
+  await assert.rejects(auto.deliver(current(), 'legacy'), /saved destination/);
+  assert.throws(() => auto.configureDestination({ ...current(), env: 'staging' }, second), /active/);
+  assert.throws(() => auto.configureDestination({ ...current(), revoked: true }, second), /active/);
+});
+
+test('DSM credentials stay separate and are never copied into destination JSON', t => {
+  const saved = auto.addCertificate({ ...cert, delivery: { kind: 'synology', host: 'nas.example', target: 'Original' } });
+  const logins = new Map([['dsm-' + saved.id, { user: 'old', password: 'old password' }]]);
+  t.mock.method(auto, 'keychainSet', (k, v) => logins.set(k, v));
+  t.mock.method(auto, 'keychainGet', k => logins.get(k));
+  t.mock.method(auto, 'keychainDelete', k => logins.delete(k));
+  const current = () => auto.listCertificates().find(c => c.id === saved.id);
+  auto.configureDestination(saved, { kind: 'synology', host: 'second.example', target: 'Other', user: 'test', password: 'new password' });
+  const id = current().destinations[1].id;
+  assert.equal(logins.get(delivery.account(saved.id, id)).password, 'new password');
+  assert.equal(logins.get(delivery.account(saved.id, 'legacy')).password, 'old password');
+  assert(!JSON.stringify(current()).includes('new password'));
+  assert.throws(() => auto.configureDestination(current(), { destinationId: id, kind: 'synology', host: 'changed.example', target: 'Other' }), /username/);
+  auto.configureDestination(current(), { destinationId: id }, true);
+  assert.equal(logins.size, 1);
+});

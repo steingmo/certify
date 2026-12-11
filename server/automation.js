@@ -174,8 +174,12 @@ function updateCertificate(id, patch) {
 }
 
 function removeCertificate(id) {
+  const cert = listCertificates().find(c => c.id === id);
+  if (cert) for (const dest of destinations(cert)) {
+    if (dest.kind === 'synology') keychainDelete(delivery.account(id, dest.id));
+  }
   writeJson('certificates.json', listCertificates().filter((c) => c.id !== id));
-  keychainDelete('dsm-' + id);
+
   keychainDelete(`pfx-${id}`);
   syncScheduler();
 }
@@ -303,14 +307,69 @@ function exportPfx(cert, password, remember) {
 }
 
 const delivery = require('./delivery');
-async function deliver(cert) {
-  try {
-    await delivery.deploy(cert, module.exports);
-    record(cert.id, 'Deployment', null, { deploymentError: null });
-  } catch (err) {
-    record(cert.id, 'Deployment', friendlyError(err), { deploymentError: friendlyError(err) });
-    throw err;
+// 2.0 saved one destination and keyed its DSM password by certificate.
+function destinations(cert) {
+  if (Array.isArray(cert.destinations)) return cert.destinations;
+  if (!cert.delivery?.kind) return [];
+  return [{ ...cert.delivery, id: 'legacy', error: cert.deploymentError || null }];
+}
+
+function deliveryFields(rows) {
+  const errors = rows.filter(d => d.error);
+  return { delivery: undefined, destinations: rows,
+    deploymentError: errors.map(d => d.error).join(' · ') || null };
+}
+
+function configureDestination(cert, input, remove = false) {
+  const rows = destinations(cert);
+  const previous = rows.find(d => d.id === input.destinationId);
+  if ((remove || input.destinationId) && !previous) throw new Error('Destination no longer exists.');
+  const id = previous?.id || crypto.randomUUID();
+  const account = delivery.account(cert.id, id);
+  const { kind, host, target, user, password } = input;
+  if (!remove) {
+    if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Choose a destination for an active production or imported certificate.');
+    const next = { id, kind, host, target };
+    delivery.validate(next);
+    if (rows.some(d => d.id !== id && d.kind === kind && d.host === host && d.target === target)) throw new Error('This destination already exists.');
+    if (kind === 'synology') {
+      if (user && password) module.exports.keychainSet(account, { user, password });
+      else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
+        throw new Error('Enter both DSM username and password for this host.');
+      }
+    }
+    if (previous) rows[rows.indexOf(previous)] = next;
+    else rows.push(next);
+  } else rows.splice(rows.indexOf(previous), 1);
+  updateCertificate(cert.id, deliveryFields(rows));
+  if (previous?.kind === 'synology' && (remove || kind !== 'synology')) module.exports.keychainDelete(account);
+}
+
+async function deliver(cert, destinationId) {
+  const selected = destinations(cert).filter(d => !destinationId || d.id === destinationId);
+  if (!selected.length) throw new Error('Choose a saved destination.');
+  const errors = [];
+  for (const dest of selected) {
+    // Never deploy to a destination removed or edited during renewal.
+    const current = listCertificates().find(c => c.id === cert.id);
+    const unchanged = d => d.id === dest.id && d.kind === dest.kind && d.host === dest.host && d.target === dest.target;
+    if (!current || current.revoked || !destinations(current).some(unchanged)) {
+      errors.push('Destination changed. Check the saved settings.');
+      continue;
+    }
+    let error = null;
+    const name = dest.host || dest.target || dest.kind;
+    try { await delivery.deploy({ ...current, delivery: dest }, module.exports); }
+    catch (err) {
+      error = friendlyError(err);
+      errors.push(name + ' — ' + error);
+    }
+    const latest = listCertificates().find(c => c.id === cert.id);
+    if (!latest) continue;
+    const rows = destinations(latest).map(d => unchanged(d) ? { ...d, error, lastRun: new Date().toISOString() } : d);
+    record(cert.id, 'Deployment · ' + name, error, deliveryFields(rows));
   }
+  if (errors.length) throw new Error(errors.join(' · '));
 }
 
 async function checkRemote(cert) {
@@ -346,7 +405,7 @@ async function renewCertificate(cert, log = () => {}) {
     record(cert.id, result ? 'PFX export' : 'Renewal', error, result ? { exportError: error } : { lastRun: new Date().toISOString(), lastError: error });
     return { cert, ok: false, error: result ? 'Renewed, but PFX export failed: ' + error : error };
   }
-  if (cert.delivery?.kind) {
+  if (destinations(cert).length) {
     try { await deliver(cert); }
     catch (err) { return { cert, ok: false, error: 'Renewed, but deployment failed: ' + friendlyError(err) }; }
   }
@@ -472,7 +531,7 @@ module.exports = {
   certificateInfo,
   issueWithProvider,
   renewCertificate,
-  renewDue, deliver, checkRemote, exportPfx,
+  renewDue, deliver, destinations, configureDestination, checkRemote, exportPfx,
   notify,
   syncScheduler,
   getSchedulerStatus: () => schedulerStatus,

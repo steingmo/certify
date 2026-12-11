@@ -91,6 +91,10 @@ try {
 } finally { Remove-Item $file -Force }
 `;
 
+function account(certId, destinationId) {
+  return 'dsm-' + certId + (destinationId && destinationId !== 'legacy' ? '-' + destinationId : '');
+}
+
 async function deploy(cert, auto, execute = run) {
   const { kind, host, target } = cert.delivery || {};
   if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Deployment requires a non-staging, active certificate and a saved destination.');
@@ -102,7 +106,7 @@ async function deploy(cert, auto, execute = run) {
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||
       new crypto.X509Certificate(read('fullchain.pem')).fingerprint256 !== leaf.fingerprint256) throw new Error('Check certificate validity and key before deploying.');
   if (kind === 'script') return execute(target, [dir, cert.domains[0]]);
-  if (kind === 'synology') return synology(host, target, dir, auto.keychainGet('dsm-' + cert.id));
+  if (kind === 'synology') return synology(host, target, dir, auto.keychainGet(account(cert.id, cert.delivery.id)));
   if (kind === 'azure') {
     const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'certify-'));
     const file = path.join(tmp, 'bundle.pem');
@@ -179,4 +183,4 @@ async function alert(auto, message, test = false) {
   if (errors.length) throw new Error(errors.join(', '));
 }
 
-module.exports = { validate, deploy, monitor, endpoint, alert };
+module.exports = { account, validate, deploy, monitor, endpoint, alert };

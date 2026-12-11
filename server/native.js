@@ -58,20 +58,13 @@ module.exports = function native(app, auto, startJob) {
       case 'inspect':
         return res.json(files.describe(new crypto.X509Certificate(read())));
       case 'save': {
-        const { providerId, email, monitor, warnDays, autoRenew, kind, host, target, user, password } = input;
+        const { providerId, email, monitor, warnDays, autoRenew } = input;
         if (monitor) delivery.endpoint(monitor);
         if (!Number.isInteger(warnDays) || warnDays < 0 || warnDays > 365) throw new Error('Warning days must be between 0 and 365.');
         if (providerId && (!auto.listProviders().some(p => p.id === providerId) || !/^\S+@\S+\.\S+$/.test(email))) throw new Error('Choose a provider and valid email.');
         if (autoRenew && (!providerId || cert.revoked || cert.env === 'imported')) throw new Error('Automatic renewal requires an active ACME certificate and DNS provider.');
-        if (kind && (cert.env === 'staging' || cert.revoked)) throw new Error('Cannot deploy staging or revoked certificates.');
-        delivery.validate({ kind, host, target });
-        if (kind === 'synology') {
-          if (user && password) auto.keychainSet('dsm-' + id, { user, password });
-          else if (host !== cert.delivery?.host || !auto.keychainGet('dsm-' + id)) throw new Error('Enter DSM credentials for this host.');
-        }
-        auto.updateCertificate(id, { providerId, email, autoRenew, monitor, warnDays, delivery: { kind, host, target },
-          ...(monitor !== cert.monitor && { monitorError: null, checkedAt: null }),
-          ...(kind !== cert.delivery?.kind && { deploymentError: null }) });
+        auto.updateCertificate(id, { providerId, email, autoRenew, monitor, warnDays,
+          ...(monitor !== cert.monitor && { monitorError: null, checkedAt: null }) });
         auto.syncScheduler();
         break;
       }
@@ -85,7 +78,12 @@ module.exports = function native(app, auto, startJob) {
         auto.keychainDelete('pfx-' + id);
         break;
       case 'monitor': return res.json(await auto.checkRemote(cert));
-      case 'deploy': await auto.deliver(cert); break;
+      case 'destination': auto.configureDestination(cert, input); break;
+      case 'remove-destination': auto.configureDestination(cert, input, true); break;
+      case 'deploy':
+        if (!input.destinationId) throw new Error('Choose a saved destination.');
+        await auto.deliver(cert, input.destinationId);
+        break;
       case 'dry':
         if (!cert.providerId || cert.env === 'imported' || cert.revoked) throw new Error('Choose a DNS provider for an active ACME certificate.');
         return res.json({ jobId: startJob(async log => {

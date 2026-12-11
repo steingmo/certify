@@ -26,10 +26,9 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
-## Using Certify 2.0
+## Using Certify 2.1
 
-The development build uses a native SwiftUI interface. Published releases
-and Homebrew may still carry an earlier version. Closing the window keeps
+Certify uses a native SwiftUI interface. Closing the window keeps
 the menu bar monitor running. Quit with ⌘Q. The login agent can still run
 scheduled tasks after you quit.
 
@@ -91,10 +90,20 @@ stored passwords. Certificate files remain on disk.
 
 ### Deployment
 
-Deployment is disabled by default. Select one destination per certificate
-and save it to enable delivery after renewal. Staging and revoked entries
-cannot deploy. **Deploy now** transfers the current key and certificate
-without a new order. Use it to retry a failed deployment.
+In the **Deployments** sidebar, choose **Add destination** next to a
+production or imported certificate. Use **Import certificate** for an
+existing PFX or PEM with a matching key. These settings are also available
+in the certificate’s **Deployment** tab. Staging and revoked certificates
+cannot deploy.
+
+You can save multiple servers for each certificate. Certify keeps existing
+2.0 destinations and their Keychain credentials. **Deploy now** sends the
+current certificate and key to the selected server after confirmation.
+Imported certificates use manual deployment. For certificates renewed by
+Certify, saving a destination enables delivery after renewal. If a server
+fails, Certify continues with the remaining servers. Use **Retry** on the
+failed server to avoid reissuing the certificate. Removing a destination
+leaves files on that server in place.
 
 | Destination | Setup |
 | --- | --- |

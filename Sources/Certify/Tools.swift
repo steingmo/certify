@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ToolsView: View {
     @EnvironmentObject var library: Library
     @State private var action = "inspect"
+    @State private var returnToDeployments = false
     @State private var file = ""
     @State private var key = ""
     @State private var password = ""
@@ -27,8 +28,12 @@ struct ToolsView: View {
                 "password": password, "exportPassword": exportPassword, "includeKey": includeKey,
                 "domains": domains, "host": host, "output": path])
             output = result.pretty
-            password = ""; exportPassword = ""
-            if action == "import" { library.page = .dashboard; library.notice = result.string("message") }
+            if action != "inspect" { password = "" }
+            exportPassword = ""
+            if action == "import" {
+                library.page = returnToDeployments ? .deployments : .dashboard
+                library.notice = result.string("message")
+            }
         }
     }
     var body: some View {
@@ -37,28 +42,43 @@ struct ToolsView: View {
                 Picker("Tool", selection: $action) {
                     ForEach(choices.keys.sorted(), id: \.self) { value in Text(choices[value]!).tag(value) }
                 }.onChange(of: action) { _ in output = "" }
-                if action == "tls" { TextField("Server", text: $host, prompt: Text("www.example.com:443")) }
-                else if action == "csr" { TextField("DNS names", text: $domains, prompt: Text("example.com, *.example.com")) }
+                if action == "tls" { FormInput("Server", text: $host, hint: "www.example.com:443") }
+                else if action == "csr" { FormInput("DNS names", text: $domains, hint: "example.com, *.example.com") }
                 else {
                     HStack {
-                        TextField("Certificate", text: $file, prompt: Text("Drop a PEM, PFX, DER or CER file here"))
+                        FormInput("Certificate", text: $file, hint: "Drop a PEM, PFX, DER or CER file here")
                         Button("Choose…") { if let path = chooseFile() { file = path; output = "" } }
                     }
                     HStack {
-                        TextField("Private key", text: $key, prompt: Text("Optional separate PEM file"))
+                        FormInput("Private key", text: $key, hint: "Optional separate PEM file")
                         Button("Choose…") { if let path = chooseFile() { key = path } }
                     }
-                    SecureField("Input password", text: $password)
-                    if action == "pfx" { SecureField("Export password", text: $exportPassword) }
+                    FormInput("Input password", text: $password, hint: "If encrypted, enter the file password", secure: true)
+                    if action == "pfx" { FormInput("Export password", text: $exportPassword, hint: "Create a password for the PFX", secure: true) }
                     if action == "pem" { Toggle("Include unencrypted private key", isOn: $includeKey) }
                     if action == "import" { Text("Copies the certificate and any supplied key to Application Support. Imported keys are stored unencrypted with owner-only permissions.") }
                 }
-                Button(choices[action]!) { run() }.buttonStyle(.borderedProminent)
+                HStack {
+                    Button(choices[action]!) { run() }.buttonStyle(.borderedProminent)
+                        .disabled(action == "tls" ? host.isEmpty : action == "csr" ? domains.isEmpty : file.isEmpty)
+                    if action == "inspect" && !file.isEmpty {
+                        Button("Import to dashboard…") { action = "import" }
+                    }
+                }
             }
             if !output.isEmpty {
                 Section("Result") { Text(output).font(.body.monospaced()).textSelection(.enabled) }
             }
         }.formStyle(.grouped)
+        .onAppear {
+            if let source = library.importSource {
+                returnToDeployments = source == .deployments
+                action = "import"
+                library.importSource = nil
+            }
+        }
+        .onChange(of: file) { _ in output = ""; password = "" }
+        .onChange(of: key) { _ in output = "" }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first, first.isFileURL else { return false }
             action = "inspect"; file = first.path; key = ""; password = ""; output = ""
@@ -86,15 +106,15 @@ struct NotificationsView: View {
                 Text("Saving replaces all external destinations in Keychain. Saved secrets are never displayed.").foregroundStyle(.secondary)
             }
             Section("HTTPS destinations") {
-                SecureField("Slack webhook", text: $fields.field("slack"))
-                SecureField("Teams webhook", text: $fields.field("teams"))
-                SecureField("Custom webhook", text: $fields.field("webhook"))
+                FormInput("Slack webhook", text: $fields.field("slack"), hint: "https://hooks.slack.com/…", secure: true)
+                FormInput("Teams webhook", text: $fields.field("teams"), hint: "Paste your Teams workflow URL", secure: true)
+                FormInput("Custom webhook", text: $fields.field("webhook"), hint: "https://example.com/alerts", secure: true)
             }
             Section("Email") {
-                TextField("SMTP server", text: $fields.field("smtp"), prompt: Text("smtp.example.com:587"))
-                TextField("Sender / username", text: $fields.field("user"))
-                SecureField("Password", text: $fields.field("password"))
-                TextField("Recipient", text: $fields.field("to"))
+                FormInput("SMTP server", text: $fields.field("smtp"), hint: "smtp.example.com:587")
+                FormInput("Sender / username", text: $fields.field("user"), hint: "alerts@example.com")
+                FormInput("Password", text: $fields.field("password"), hint: "Enter password", secure: true)
+                FormInput("Recipient", text: $fields.field("to"), hint: "team@example.com")
             }
             Section {
                 HStack {

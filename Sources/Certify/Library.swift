@@ -42,12 +42,13 @@ struct Certificate: Identifiable {
 }
 
 enum Page: String, CaseIterable {
-    case dashboard = "Certificates", request = "New certificate", providers = "DNS providers"
+    case dashboard = "Certificates", request = "New certificate", deployments = "Deployments", providers = "DNS providers"
     case tools = "Certificate tools", alerts = "Notifications"
     var icon: String {
         switch self {
         case .dashboard: return "checkmark.seal"
         case .request: return "plus.circle"
+        case .deployments: return "server.rack"
         case .providers: return "network"
         case .tools: return "wrench.and.screwdriver"
         case .alerts: return "bell"
@@ -72,6 +73,11 @@ final class Library: ObservableObject {
     @Published var progress = ""
     @Published var error: String?
     @Published var notice = ""
+    var importSource: Page?
+    func showImport() {
+        importSource = page
+        page = .tools
+    }
     var server: ServerManager?
     var attention: Int { certificates.filter { $0.status != "Healthy" }.count }
 

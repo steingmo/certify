@@ -288,7 +288,7 @@ app.get('/api/certificates', (req, res) => {
   res.json({
     scheduler: auto.getSchedulerStatus(),
     certificates: auto.listCertificates().map((c) => ({
-      ...c, outDir: auto.directory(c), due: auto.isDue(auto.certificateInfo(c)),
+      ...c, destinations: auto.destinations(c), outDir: auto.directory(c), due: auto.isDue(auto.certificateInfo(c)),
       provider: (providers.find((p) => p.id === c.providerId) || {}).name || (c.providerId ? 'Missing provider' : 'Manual'),
       ...auto.certificateInfo(c),
     })),
