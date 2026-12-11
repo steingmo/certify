@@ -36,6 +36,13 @@ struct CertifyApp: App {
         }
         MenuBarExtra {
             Text("\(library.certificates.count) certificates · \(library.attention) need attention")
+            if library.failedCount > 0 {
+                Button("⚠︎ \(library.failedCount) failed destinations") {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    library.page = .deployments
+                }
+            }
             ForEach(library.certificates.prefix(8)) { c in
                 Button("\(c.name) — \(c.status)") {
                     openWindow(id: "main")
@@ -75,6 +82,10 @@ struct Workspace: View {
                     case .request: RequestView()
                     case .deployments: DeploymentsView()
                     case .providers: ProvidersView()
+                    case .calendar: ExpiryCalendar()
+                    case .servers: ServersView()
+                    case .activity: ActivityView()
+                    case .preferences: PreferencesView()
                     case .tools: ToolsView()
                     case .alerts: NotificationsView()
                     }
@@ -87,7 +98,7 @@ struct Workspace: View {
             CertificateView(initial: cert).environmentObject(library).modifier(Errors(inSheet: true))
         }
         .modifier(Errors())
-        .task {
+        .task(id: library.page) {
             while !Task.isCancelled {
                 if !library.busy {
                     do { try await library.refresh() }
@@ -119,6 +130,7 @@ struct Dashboard: View {
                     Text("Automatic").tag(2)
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 Spacer()
+                Button("Export CSV…") { library.exportInventory() }
                 Button { library.page = .request } label: { Label("New certificate", systemImage: "plus") }
                     .buttonStyle(.borderedProminent)
             }

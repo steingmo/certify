@@ -68,9 +68,10 @@ test('inspect, export, reimport, verify and generate a CSR', async () => {
   assert.equal((await inspect({ file, keyFile: output + '.key' })).keyMatch, 'Mismatch');
 });
 
-test('missing PFX password stops renewal before a new order', async t => {
+test('missing PFX password queues export without blocking renewal', async t => {
   const c = auto.addCertificate({ ...cert, providerId: 'test', pfx: true });
   t.mock.method(auto, 'keychainGet', () => null);
+  t.mock.method(auto, 'issueWithProvider', async () => ({ notAfter: new Date() }));
   const result = await auto.renewCertificate(c);
   assert.match(result.error, /PFX password/);
   assert.match(auto.listCertificates().find(v => v.id === c.id).history[0].error, /Keychain/);
@@ -317,4 +318,143 @@ test('DSM credentials stay separate and are never copied into destination JSON',
   assert.throws(() => auto.configureDestination(current(), { destinationId: id, kind: 'synology', host: 'changed.example', target: 'Other' }), /username/);
   auto.configureDestination(current(), { destinationId: id }, true);
   assert.equal(logins.size, 1);
+});
+
+const state = require('./state');
+
+test('another process cannot renew while locked and its exit releases locks', () => {
+  const run = () => execFileSync(process.execPath, ['-e', "require('./state').acquire('certificate:example')"], { cwd: __dirname, stdio: 'pipe' });
+  const release = state.acquire('certificate:example');
+  try { assert.throws(run, /Another operation/); } finally { release(); }
+  run();
+  state.acquire('certificate:example')();
+});
+
+test('replacement requires approval for removed names and keeps bindings and history', () => {
+  const { replaceImported } = require('./files');
+  const folder = path.join(root, 'rotate');
+  auto.writeCertFiles(folder, domains, key, pem);
+  const current = auto.addCertificate({ ...cert, folder, env: 'imported', monitor: 'example.org', warnDays: 21,
+    destinations: [{ id: 'keep', kind: 'sftp', host: 'example.org', target: '/srv' }], history: [{ action: 'first' }] });
+  const cfg = path.join(root, 'rotate.cnf');
+  fs.writeFileSync(cfg, fs.readFileSync(config, 'utf8').replace(',DNS:*.example.org', ''));
+  const next = execFileSync('/usr/bin/openssl', ['req', '-key', keyFile, '-new', '-x509', '-config', cfg, '-subj', '/CN=example.org', '-days', '180']);
+  const input = { file: path.join(root, 'new.pfx'), password: 'password' };
+  fs.writeFileSync(input.file, auto.buildPfx(key, next.toString(), input.password, 'rotation'));
+  const preview = replaceImported(auto, current, input);
+  assert.deepEqual(preview.removed, ['*.example.org']);
+  Object.assign(input, { apply: true, before: preview.current.fingerprint, after: preview.replacement.fingerprint });
+  assert.throws(() => replaceImported(auto, current, input), /removed DNS/);
+  assert.throws(() => replaceImported(auto, current, { ...input, before: 'changed' }), /Files changed/);
+  replaceImported(auto, current, { ...input, acceptRemoved: true });
+  const saved = auto.listCertificates().find(c => c.id === current.id);
+  assert.equal(saved.monitor, 'example.org');
+  assert.equal(saved.warnDays, 21);
+  assert.equal(saved.history[1].action, 'first');
+  assert.equal(saved.destinations[0].id, 'keep');
+  assert.equal(auto.certificateInfo(saved).fingerprint, input.after);
+});
+
+test('scheduled recovery retries only failed work without issuing again', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  state.write('certificates.json', []);
+  const c = auto.addCertificate({ ...cert, providerId: 'provider', pfx: true, destinations:
+    ['first','second'].map(id => ({ id, kind: 'sftp', host: id, target: '/srv', endpoint: id + '.example.org' })) });
+  let online = false;
+  const issued = t.mock.method(auto, 'issueWithProvider', async () => ({ notAfter: new Date() }));
+  t.mock.method(auto, 'keychainGet', () => online ? 'secret' : null);
+  t.mock.method(delivery, 'alert', async () => {});
+  t.mock.method(delivery, 'monitor', async () => {});
+  const calls = [];
+  t.mock.method(delivery, 'deploy', async row => {
+    calls.push(row.delivery.id);
+    if (!online && row.delivery.id === 'second') throw new Error('offline');
+  });
+  assert.equal((await auto.renewCertificate(c)).ok, false);
+  const [failed] = auto.listCertificates();
+  assert(failed.exportRetry.at && failed.destinations[1].retry.at);
+  assert.equal(failed.destinations[0].verified, auto.certificateInfo(c).fingerprint);
+  await auto.renewDue();
+  assert.deepEqual(calls, ['first','second']);
+  online = true;
+  failed.exportRetry.at = failed.destinations[1].retry.at = new Date(0).toISOString();
+  auto.updateCertificate(c.id, { exportRetry: failed.exportRetry, destinations: failed.destinations });
+  await auto.renewDue();
+  const [done] = auto.listCertificates();
+  assert.equal(done.exportError, null);
+  assert.equal(done.destinations[1].retry, null);
+  assert.deepEqual(calls, ['first','second','second']);
+  assert.equal(issued.mock.callCount(), 1);
+});
+
+test('server profile links, read-only preflight and authenticated settings restore', async () => {
+  state.profile({ name: 'Server', kind: 'sftp', host: 'backup.example.org' }, auto);
+  const [profile] = state.profiles();
+  const c = auto.addCertificate({ ...cert, folder: path.join(root, 'linked') });
+  const dest = { profileId: profile.id, kind: profile.kind, host: profile.host, target: '/srv' };
+  auto.configureDestination(c, dest);
+  assert.throws(() => state.profile({ id: profile.id, remove: true }, auto), /Detach/);
+  await delivery.preflight(c, dest, auto, async (bin, args, input) => assert.equal(input, 'cd /srv\npwd\n'));
+  const out = path.join(root, 'settings.json');
+  state.backup(out);
+  const original = fs.readFileSync(out, 'utf8');
+  fs.writeFileSync(out, original.replace('backup.example.org', 'untrusted.example.org'));
+  assert.throws(() => state.restore(out, auto), /unmodified/);
+  fs.writeFileSync(out, original);
+  state.write('schedule.json', { time: '11:11' });
+  state.restore(out, auto);
+  assert.equal(state.settings().time, '03:17');
+});
+
+test('nginx test and Apache reload failures roll back the entire file set', () => {
+  for (const kind of ['nginx', 'apache']) {
+    const folder = path.join(root, kind);
+    fs.mkdirSync(folder);
+    const files = ['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem'];
+    for (const name of files) {
+      fs.writeFileSync(path.join(folder, name), 'old');
+      fs.writeFileSync(path.join(folder, name + '.new'), 'new');
+    }
+    fs.writeFileSync(path.join(folder, 'sudo'), '#!/bin/sh\n[ "$2" != "' + (kind === 'nginx' ? 'nginx' : 'systemctl') + '" ] || grep -q old cert.pem\n', { mode: 0o700 });
+    assert.throws(() => execFileSync('/bin/sh', ['-c', delivery.activate(kind, '.', '.new')],
+      { cwd: folder, env: { PATH: folder + ':/usr/bin:/bin' }, stdio: 'pipe' }), /Previous files restored/);
+    for (const name of files) assert.equal(fs.readFileSync(path.join(folder, name), 'utf8'), 'old');
+  }
+});
+
+test('desktop batch API verifies each live endpoint and does not resend keys', async t => {
+  const folder = path.join(root, 'batch');
+  auto.writeCertFiles(folder, domains, key, pem);
+  const destinations = ['one', 'two'].map(id => ({ id, host: id, kind: 'sftp', target: '/srv', endpoint: id + '.example.org' }));
+  const current = auto.addCertificate({ ...cert, folder, destinations });
+  const deploy = t.mock.method(delivery, 'deploy', async () => {});
+  const check = t.mock.method(delivery, 'monitor', async host => {
+    if (host.startsWith('two')) throw new Error('Certificate mismatch');
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const headers = { Authorization: 'Bearer ' + process.env.CERTIFY_SESSION, 'Content-Type': 'application/json' };
+  const get = async route => (await fetch(base + route, { headers })).json();
+  const post = async (route, data) => (await fetch(base + route, { headers, method: 'POST', body: JSON.stringify(data) })).json();
+  const { jobId } = await post('manage/' + current.id + '/batch', { ids: ['one', 'two'], verify: true });
+  assert(jobId);
+  let job;
+  for (let i = 0; i < 100; i++) {
+    job = await get('jobs/' + jobId);
+    if (job.status !== 'running') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(job.status, 'error');
+  assert.match(job.error, /mismatch/);
+  const row = (await get('certificates')).certificates.find(c => c.id === current.id);
+  assert.equal(row.destinations[0].verified, row.fingerprint);
+  assert.match(row.destinations[1].error, /mismatch/);
+  assert.equal(deploy.mock.callCount(), 0);
+  assert.equal(check.mock.callCount(), 2);
+  assert((await get('activity')).events.some(e => e.error === 'Certificate mismatch'));
+  await post('settings', { action: 'schedule', time: '09:41', reminders: '7, 30, 7' });
+  assert.deepEqual((await get('control')).schedule, { time: '09:41', reminders: [30, 7] });
 });

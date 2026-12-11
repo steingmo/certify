@@ -35,14 +35,16 @@ struct Certificate: Identifiable {
         if days <= 0 { return "Expired" }
         if !issues.isEmpty { return "Check failed" }
         if days <= 7 { return "Critical" }
+        if destinations.contains(where: { health($0) == "Out of date" }) { return "Out of date" }
         if data.flag("due") || days <= (data["warnDays"] as? Int ?? 0) { return "Due soon" }
         return "Healthy"
     }
-    var color: Color { status == "Healthy" ? .green : status == "Due soon" ? .orange : .red }
+    var color: Color { status == "Healthy" ? .green : ["Due soon", "Out of date"].contains(status) ? .orange : .red }
 }
 
 enum Page: String, CaseIterable {
     case dashboard = "Certificates", request = "New certificate", deployments = "Deployments", providers = "DNS providers"
+    case servers = "Servers", calendar = "Expiry calendar", activity = "Activity", preferences = "Settings"
     case tools = "Certificate tools", alerts = "Notifications"
     var icon: String {
         switch self {
@@ -50,6 +52,10 @@ enum Page: String, CaseIterable {
         case .request: return "plus.circle"
         case .deployments: return "server.rack"
         case .providers: return "network"
+        case .servers: return "externaldrive.connected.to.line.below"
+        case .calendar: return "calendar"
+        case .activity: return "clock.arrow.circlepath"
+        case .preferences: return "gearshape"
         case .tools: return "wrench.and.screwdriver"
         case .alerts: return "bell"
         }
@@ -67,6 +73,11 @@ final class Library: ObservableObject {
     @Published var certificates: [Certificate] = []
     @Published var providers: [JSON] = []
     @Published var types: [JSON] = []
+    @Published var profiles: [JSON] = []
+    @Published var schedule: JSON = [:]
+    @Published var events: [JSON] = []
+    @Published var activeTarget = ""
+    var failedCount: Int { certificates.reduce(0) { $0 + $1.failures.count } }
     @Published var scheduler = ""
     @Published var selection: Certificate?
     @Published var busy = false
@@ -103,6 +114,10 @@ final class Library: ObservableObject {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 let state = try await api("jobs/" + job)
                 progress = (state["log"] as? [String])?.last ?? "Working…"
+                if route.hasSuffix("/batch") {
+                    activeTarget = (state["log"] as? [String] ?? []).last { $0.hasPrefix("Deploying to ") || $0.hasPrefix("Checking ") } ?? ""
+                    if state.string("status") == "running" { try await refresh() }
+                }
                 if state.string("status") == "error" { throw APIError(message: state.string("error")) }
                 if state.string("status") == "done" { return state["result"] as? JSON ?? [:] }
             }
@@ -111,6 +126,10 @@ final class Library: ObservableObject {
     }
 
     func refresh() async throws {
+        let control = try await api("control")
+        profiles = control.rows("profiles")
+        schedule = control["schedule"] as? JSON ?? [:]
+        if page == .activity { events = try await api("activity").rows("events") }
         let dns = try await api("providers")
         providers = dns.rows("providers")
         types = dns.rows("types")
@@ -126,7 +145,7 @@ final class Library: ObservableObject {
         progress = title
         notice = ""
         Task {
-            defer { busy = false }
+            defer { busy = false; activeTarget = "" }
             do { try await operation() } catch { self.error = error.localizedDescription }
             do { try await refresh() } catch { self.error = error.localizedDescription }
         }

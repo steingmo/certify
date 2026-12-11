@@ -21,6 +21,7 @@ const dns = require('dns');
 const express = require('express');
 const acme = require('acme-client');
 const auto = require('./automation');
+const state = require('./state');
 const { getAccountKey, friendlyError, sanitizeFolderName } = auto;
 
 const app = express();
@@ -32,6 +33,15 @@ app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
   if (token && req.headers.authorization !== 'Bearer ' + token) return res.sendStatus(403);
   if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) return res.sendStatus(403);
+  next();
+});
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.path.startsWith('/api/')) {
+    res.on('finish', () => {
+      try { state.audit(req.method + ' ' + req.path.slice(5), '', res.statusCode >= 400 ? 'HTTP ' + res.statusCode : null); }
+      catch (err) { console.error('Activity log write failed:', err.code); }
+    });
+  }
   next();
 });
 app.use(express.json());
@@ -153,28 +163,30 @@ app.post('/api/issue', async (req, res) => {
   if (!entry) return res.status(404).json({ error: 'Order not found. Start over.' });
 
   try {
-    const { client, order, pending, list, folder } = entry;
+    await state.exclusive('certificate:' + auto.directory({ folder: entry.folder, domains: entry.list }), async () => {
+      const { client, order, pending, list, folder } = entry;
 
-    // Tell the CA each pending challenge is ready, then wait for validation
-    for (const { authz, challenge } of pending) {
-      if (authz.status === 'valid') continue;
-      await client.completeChallenge(challenge);
-      await client.waitForValidStatus(challenge);
-    }
+      // Tell the CA each pending challenge is ready, then wait for validation
+      for (const { authz, challenge } of pending) {
+        if (authz.status === 'valid') continue;
+        await client.completeChallenge(challenge);
+        await client.waitForValidStatus(challenge);
+      }
 
-    // RSA 2048 keeps the resulting PFX importable everywhere (incl. older Windows).
-    const [certKey, csr] = await acme.crypto.createCsr(
-      { commonName: list[0], altNames: list },
-      await acme.crypto.createPrivateRsaKey(2048)
-    );
-    const finalized = await client.finalizeOrder(order, csr);
-    const issued = auto.writeCertFiles(folder, list, certKey, await client.getCertificate(finalized));
-    entry.issued = issued;
-    const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, folder, isolated: true });
-    entry.certificateId = cert.id;
-    if (token) orders.delete(String(req.body.id));
-    auto.record(cert.id, 'Issued manually');
-    res.json({ ...issuedResponse(issued), certificateId: entry.certificateId });
+      // RSA 2048 keeps the resulting PFX importable everywhere (incl. older Windows).
+      const [certKey, csr] = await acme.crypto.createCsr(
+        { commonName: list[0], altNames: list },
+        await acme.crypto.createPrivateRsaKey(2048)
+      );
+      const finalized = await client.finalizeOrder(order, csr);
+      const issued = auto.writeCertFiles(folder, list, certKey, await client.getCertificate(finalized));
+      entry.issued = issued;
+      const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, folder, isolated: true });
+      entry.certificateId = cert.id;
+      if (token) orders.delete(String(req.body.id));
+      auto.record(cert.id, 'Issued manually');
+      res.json({ ...issuedResponse(issued), certificateId: entry.certificateId });
+    });
   } catch (err) {
     res.status(500).json({ error: friendlyError(err) });
   }
@@ -268,7 +280,7 @@ app.post('/api/auto-issue', (req, res) => {
   const providerId = String(req.body.providerId || '');
   if (!auto.listProviders().some((p) => p.id === providerId)) return res.status(400).json({ error: 'Choose a DNS provider.' });
 
-  const jobId = startJob(async (log) => {
+  const jobId = startJob(log => state.exclusive('certificate:' + auto.directory({ folder, domains: list }), async () => {
     const issued = await auto.issueWithProvider({ domains: list, email, env, folder, providerId }, log);
     const cert = auto.addCertificate({ domains: list, email, env, folder, isolated: true, providerId, autoRenew: !!req.body.autoRenew, lastRun: new Date().toISOString(), lastError: null });
     auto.record(cert.id, 'Issued');
@@ -277,7 +289,7 @@ app.post('/api/auto-issue', (req, res) => {
     const id = String(orderSeq++);
     if (!token) orders.set(id, { list, env, folder, email, issued, certificateId: cert.id });
     return { id, certificateId: cert.id, autoRenew: cert.autoRenew, ...issuedResponse(issued) };
-  });
+  }));
   res.json({ jobId });
 });
 
@@ -307,8 +319,9 @@ app.post('/api/certificates/:id/renew', (req, res) => {
   });
 });
 
-app.delete('/api/certificates/:id', (req, res) => {
-  auto.removeCertificate(req.params.id);
+app.delete('/api/certificates/:id', async (req, res) => {
+  const cert = auto.listCertificates().find(c => c.id === req.params.id);
+  if (cert) await auto.locked(cert, () => auto.removeCertificate(cert.id));
   res.json({ ok: true });
 });
 
@@ -322,7 +335,7 @@ if (require.main !== module) {
 } else if (process.argv.includes('--renew')) {
   // Run by the launchd agent: renew what's due, notify, exit.
   const log = (line) => console.log(`${new Date().toISOString()} ${line}`);
-  auto.renewDue(log).then((results) => {
+  auto.renewDue(log, true).then((results) => {
     log('Renewals attempted: ' + results.length);
     process.exit(results.some(r => !r.ok) ? 1 : 0);
   });

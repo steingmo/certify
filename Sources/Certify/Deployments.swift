@@ -1,6 +1,6 @@
 import SwiftUI
 
-private let destinationNames = [
+let destinationNames = [
     "sftp": "SFTP", "nginx": "Nginx", "apache": "Apache", "iis": "Windows IIS",
     "rds": "Remote Desktop Services", "azure": "Azure Key Vault",
     "synology": "Synology DSM", "script": "Custom executable"
@@ -13,6 +13,7 @@ extension Certificate {
 
 struct DeploymentsView: View {
     @EnvironmentObject var library: Library
+    @State private var byServer = false
     @State private var query = ""
     private var eligible: [Certificate] { library.certificates.filter(\.canDeploy) }
     private var matches: [Certificate] {
@@ -36,7 +37,12 @@ struct DeploymentsView: View {
                         .buttonStyle(.borderedProminent)
                 }.padding(.vertical, 6)
             }
-            if eligible.isEmpty {
+            Picker("Group", selection: $byServer) {
+                Text("By certificate").tag(false)
+                Text("By server").tag(true)
+            }.labelsHidden().pickerStyle(.segmented)
+            if byServer { ServerInventory(query: query) }
+            else if eligible.isEmpty {
                 Section("Get started") {
                     Text("Import a PFX or PEM with its private key, or request a production certificate. Staging and revoked certificates cannot be deployed.")
                     Button("New certificate…") { library.page = .request }
@@ -44,9 +50,7 @@ struct DeploymentsView: View {
             } else if matches.isEmpty {
                 Text("No certificates or servers match your search.").foregroundStyle(.secondary)
             }
-            ForEach(matches) { cert in
-                DestinationSection(cert: cert)
-            }
+            if !byServer { ForEach(matches) { cert in DestinationSection(cert: cert) } }
         }.formStyle(.grouped).searchable(text: $query, prompt: "Find a certificate or server")
     }
 }
@@ -55,6 +59,7 @@ private struct DestinationAction: Identifiable {
     let id: String
     let name: String
     let remove: Bool
+    var ids: [String] = []
 }
 
 struct DestinationSection: View {
@@ -66,7 +71,11 @@ struct DestinationSection: View {
 
     private func confirm(_ action: DestinationAction) {
         library.perform(action.remove ? "Removing destination…" : "Deploying to " + action.name + "…") {
-            try await library.api(route + (action.remove ? "remove-destination" : "deploy"), ["destinationId": action.id])
+            if action.remove {
+                try await library.api(route + "remove-destination", ["destinationId": action.id])
+            } else {
+                try await library.api(route + "batch", ["ids": action.ids.isEmpty ? [action.id] : action.ids])
+            }
             library.notice = action.remove ? "Destination removed." : "Deployed to " + action.name + "."
         }
     }
@@ -76,18 +85,30 @@ struct DestinationSection: View {
         let name = [item.string("host"), item.string("target")].filter { !$0.isEmpty }.joined(separator: " · ")
         let error = item.string("error")
         return HStack(spacing: 10) {
-            Image(systemName: !error.isEmpty ? "exclamationmark.triangle.fill" : item.string("lastRun").isEmpty ? "server.rack" : "checkmark.circle.fill")
-                .foregroundStyle(!error.isEmpty ? Color.red : item.string("lastRun").isEmpty ? Color.secondary : Color.green)
+            if !library.activeTarget.isEmpty && library.activeTarget.contains(name) {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: !error.isEmpty ? "exclamationmark.triangle.fill" : cert.health(item) == "Verified live" ? "checkmark.seal.fill" : "server.rack")
+                    .foregroundStyle(cert.tint(item))
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(destinationNames[item.string("kind")] ?? item.string("kind")).fontWeight(.semibold)
                 Text(name).textSelection(.enabled).foregroundStyle(.secondary)
+                Text(cert.health(item) + (item.string("endpoint").isEmpty ? "" : " · " + item.string("endpoint")))
+                    .font(.caption.bold()).foregroundStyle(cert.tint(item))
+                if let retry = item["retry"] as? JSON, let at = ISO8601DateFormatter.withMilliseconds.date(from: retry.string("at")) {
+                    Text("Retry after " + at.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                }
                 if !error.isEmpty {
                     Text(error).foregroundStyle(.red).textSelection(.enabled)
                 } else if let date = ISO8601DateFormatter.withMilliseconds.date(from: item.string("lastRun")) {
                     Text("Deployed " + date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-                } else { Text("No deployment recorded").font(.caption).foregroundStyle(.secondary) }
+                }
             }
             Spacer()
+            if !item.string("endpoint").isEmpty {
+                Button("Verify") { verify([item]) }
+            }
             Button("Edit") { editing = id }
             Button(error.isEmpty ? "Deploy now" : "Retry") { confirmation = DestinationAction(id: id, name: name, remove: false) }
                 .buttonStyle(.borderedProminent)
@@ -95,6 +116,18 @@ struct DestinationSection: View {
                 Image(systemName: "trash")
             }.help("Remove destination").accessibilityLabel("Remove destination")
         }.padding(.vertical, 5)
+    }
+
+    private func verify(_ rows: [JSON]) {
+        library.perform("Verifying live certificates…") {
+            try await library.api(route + "batch", ["ids": rows.map { $0.string("id") }, "verify": true])
+            library.notice = "Live certificates verified."
+        }
+    }
+
+    private func batch(_ rows: [JSON]) {
+        let names = rows.map { [$0.string("host"), $0.string("target")].filter { !$0.isEmpty }.joined(separator: " · ") }
+        confirmation = DestinationAction(id: "batch", name: names.joined(separator: "\n"), remove: false, ids: rows.map { $0.string("id") })
     }
 
     var body: some View {
@@ -116,6 +149,13 @@ struct DestinationSection: View {
                     self.editing = nil
                 }.id(editing)
             } else {
+                if !cert.destinations.isEmpty {
+                    HStack {
+                        Button("Deploy all (\(cert.destinations.count))") { batch(cert.destinations) }
+                        if !cert.failures.isEmpty { Button("Retry failed (\(cert.failures.count))") { batch(cert.failures) } }
+                        if !cert.verifiable.isEmpty { Button("Verify all (\(cert.verifiable.count))") { verify(cert.verifiable) } }
+                    }
+                }
                 ForEach(cert.destinations.indices, id: \.self) { index in row(cert.destinations[index]) }
                 if cert.destinations.isEmpty { Text("No destinations configured.").foregroundStyle(.secondary) }
             }
@@ -140,25 +180,37 @@ private struct DestinationEditor: View {
     @State private var target: String
     @State private var user = ""
     @State private var secret = ""
+    @State private var profileID = ""
+    @State private var endpoint = ""
+    @State private var retryScript = false
+    private var profile: JSON? { library.profiles.first { $0.string("id") == profileID } }
 
     init(cert: Certificate, initial: JSON, close: @escaping () -> Void) {
         self.cert = cert
         self.initial = initial
         self.close = close
+        _profileID = State(initialValue: initial.string("profileId"))
+        _endpoint = State(initialValue: initial.string("endpoint"))
+        _retryScript = State(initialValue: initial.flag("retryScript"))
         _kind = State(initialValue: initial["kind"] as? String ?? "sftp")
         _host = State(initialValue: initial.string("host"))
         _target = State(initialValue: initial.string("target"))
     }
 
-    private var canKeepLogin: Bool { initial.string("kind") == "synology" && initial.string("host") == host }
+    private var canKeepLogin: Bool { initial.string("profileId").isEmpty && initial.string("kind") == "synology" && initial.string("host") == host }
     private var ready: Bool {
-        guard !target.isEmpty, kind == "script" || !host.isEmpty else { return false }
-        return kind != "synology" || (!user.isEmpty && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
+        guard !target.isEmpty, service == "script" || !address.isEmpty else { return false }
+        return service != "synology" || profile != nil || (!user.isEmpty && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
+    }
+    private var service: String { profile?.string("kind") ?? kind }
+    private var address: String { profile?.string("host") ?? host }
+    private var input: JSON {
+        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": user,
+         "password": secret, "profileId": profileID, "endpoint": endpoint, "retryScript": retryScript]
     }
     private func save() {
         library.perform("Saving destination…") {
-            try await library.api("manage/" + cert.id + "/destination", ["destinationId": initial.string("id"),
-                "kind": kind, "host": host, "target": target, "user": user, "password": secret])
+            try await library.api("manage/" + cert.id + "/destination", input)
             try await library.refresh()
             close()
             library.notice = "Destination saved. Use Deploy now to send the current certificate."
@@ -166,48 +218,70 @@ private struct DestinationEditor: View {
     }
 
     var body: some View {
+        Picker("Server profile", selection: $profileID) {
+            Text("Custom connection").tag("")
+            ForEach(library.profiles.indices, id: \.self) { i in
+                Text(library.profiles[i].string("name")).tag(library.profiles[i].string("id"))
+            }
+        }.onChange(of: profileID) { _ in
+            user = ""; secret = ""; target = service == "rds" ? "RDGateway" : ""
+            if profileID.isEmpty { host = "" }
+        }
+        if let profile {
+            Text((destinationNames[service] ?? service) + " · " + profile.string("host")).foregroundStyle(.secondary)
+        } else {
         Picker("Destination type", selection: $kind) {
             ForEach(destinationNames.keys.sorted(), id: \.self) { key in Text(destinationNames[key]!).tag(key) }
         }.onChange(of: kind) { new in
             host = ""; user = ""; secret = ""; target = new == "rds" ? "RDGateway" : ""
         }
-        if kind == "script" {
+        }
+        if service == "script" {
             HStack {
                 FormInput("Executable", text: $target, hint: "/path/to/deploy.sh")
                 Button("Choose…") { if let path = chooseFile() { target = path } }
             }
             Text("Choose a trusted executable. It runs as you and receives the certificate directory and domain.").foregroundStyle(.secondary)
-        } else if kind == "azure" {
-            FormInput("Vault name", text: $host, hint: "my-key-vault")
+        } else if service == "azure" {
+            if profile == nil { FormInput("Vault name", text: $host, hint: "my-key-vault") }
             FormInput("Certificate name", text: $target, hint: "web-certificate")
             Text("Requires a signed-in Azure CLI.").foregroundStyle(.secondary)
-        } else if kind == "synology" {
-            FormInput("DSM host", text: $host, hint: "nas.example.com:5001")
+        } else if service == "synology" {
+            if profile == nil { FormInput("DSM host", text: $host, hint: "nas.example.com:5001") }
             FormInput("Certificate description", text: $target, hint: "Existing DSM description")
-            FormInput("DSM username", text: $user, hint: canKeepLogin ? "Leave blank to keep login" : "Enter username")
-            FormInput("DSM password", text: $secret, hint: canKeepLogin ? "Leave blank to keep login" : "Enter password", secure: true)
+            if profile == nil { FormInput("DSM username", text: $user, hint: canKeepLogin ? "Leave blank to keep login" : "Enter username") }
+            if profile == nil { FormInput("DSM password", text: $secret, hint: canKeepLogin ? "Leave blank to keep login" : "Enter password", secure: true) }
         } else {
-            FormInput("SSH login", text: $host, hint: "user@server.example.com")
-            if kind == "rds" {
+            if profile == nil { FormInput("SSH login", text: $host, hint: "user@server.example.com") }
+            if service == "rds" {
                 Picker("Role", selection: $target) {
                     ForEach(["RDGateway", "RDWebAccess", "RDPublishing", "RDRedirector"], id: \.self) { Text($0) }
                 }
-            } else if kind == "iis" {
+            } else if service == "iis" {
                 FormInput("HTTPS binding", text: $target, hint: "www.example.com")
             } else {
                 FormInput("Remote directory", text: $target, hint: "/etc/ssl/example.com")
             }
-            Text("Requires noninteractive SSH and a trusted host key." + (["nginx", "apache"].contains(kind) ? " Certify tests and reloads the web server." : "")).foregroundStyle(.secondary)
+            Text("Requires noninteractive SSH and a trusted host key." + (["nginx", "apache"].contains(service) ? " Certify tests and reloads the web server." : "")).foregroundStyle(.secondary)
+        }
+        FormInput("Verify TLS at", text: $endpoint, hint: "Optional · www.example.com:443")
+        if service == "script" {
+            Toggle("Allow automatic retry of this script after renewal", isOn: $retryScript)
         }
         if cert.data.string("env") != "imported" { Text("Saving enables delivery to this destination after each renewal.").foregroundStyle(.secondary) }
         HStack {
             Button("Save destination") { save() }.buttonStyle(.borderedProminent).disabled(!ready)
+            Button("Test connection") {
+                library.perform("Testing connection…") {
+                    library.notice = try await library.api("manage/" + cert.id + "/preflight", input).string("message")
+                }
+            }.disabled(!ready)
             Button("Cancel", action: close)
         }
     }
 }
 
-private extension ISO8601DateFormatter {
+extension ISO8601DateFormatter {
     static let withMilliseconds: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

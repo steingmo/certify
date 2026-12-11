@@ -10,7 +10,8 @@ struct CertificateView: View {
     @State private var email = ""
     @State private var renew = false
     @State private var monitor = ""
-    @State private var days = 0
+    @State private var reminders = ""
+    @State private var tab = 0
     @State private var password = ""
     @State private var remember = false
     var cert: Certificate { library.certificates.first { $0.id == initial.id } ?? initial }
@@ -21,7 +22,8 @@ struct CertificateView: View {
         provider = data.string("providerId")
         email = data.string("email")
         renew = data.flag("autoRenew")
-        days = data["warnDays"] as? Int ?? 0
+        let previous = data["warnDays"] as? Int ?? 0
+        reminders = (data["reminders"] as? [Int] ?? (previous > 0 ? [previous] : [])).map(String.init).joined(separator: ", ")
         monitor = data.string("monitor")
         remember = data.flag("pfx")
     }
@@ -29,7 +31,7 @@ struct CertificateView: View {
     func save() {
         library.perform("Saving…") {
             try await library.api(route + "save", ["providerId": provider, "autoRenew": renew, "email": email,
-                "monitor": monitor, "warnDays": days])
+                "monitor": monitor, "warnDays": 0, "reminders": reminders])
             library.notice = "Settings saved."
         }
     }
@@ -63,6 +65,9 @@ struct CertificateView: View {
                 Text(data.string("env").capitalized + " · " + data.string("provider") + " · " + cert.status)
                 if !details.isEmpty { Text(details).font(.callout.monospaced()).textSelection(.enabled) }
                 ForEach(cert.issues.indices, id: \.self) { i in Text(cert.issues[i]).foregroundStyle(.red).textSelection(.enabled) }
+                if data.string("env") == "imported" {
+                    Button("Replace certificate…") { tab = 4 }.buttonStyle(.borderedProminent)
+                }
                 Button("Show files in Finder") { showFile(cert.directory) }
             }
             Section("Windows PFX") {
@@ -90,7 +95,7 @@ struct CertificateView: View {
                     ProviderPicker(provider: $provider)
                     FormInput("Contact email", text: $email, hint: "admin@example.com")
                     Toggle("Renew automatically", isOn: $renew)
-                    Text("Certify checks at login and daily at 03:17. A staging test creates real DNS records and discards the test certificate.").foregroundStyle(.secondary)
+                    Text("Certify checks daily at \(library.schedule.string("time")). A staging test creates real DNS records and discards the test certificate.").foregroundStyle(.secondary)
                     HStack {
                         Button("Test saved settings") { perform("Dry") }
                         Button("Renew now") { action = "Renew" }
@@ -99,7 +104,8 @@ struct CertificateView: View {
             }
             if !data.flag("revoked") {
                 Section("Monitoring") {
-                    Stepper(days == 0 ? "Expiry alerts off" : days == 1 ? "Warn one day before expiry" : "Warn \(days) days before expiry", value: $days, in: 0...365)
+                    FormInput("Reminder days", text: $reminders, hint: "30, 14, 7, 1")
+                    Text("Days before expiry, separated by commas. Leave blank to disable.").foregroundStyle(.secondary)
                     FormInput("TLS server", text: $monitor, hint: "www.example.com:443")
                     Text("Checks trust, hostname and whether the server presents this exact certificate. Leave blank to disable.").foregroundStyle(.secondary)
                     if !data.string("checkedAt").isEmpty { Text("Last check: " + data.string("checkedAt")) }
@@ -117,10 +123,13 @@ struct CertificateView: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            TabView {
-                overview.tabItem { Text("Details") }
-                automation.tabItem { Text("Automation") }
-                if cert.canDeploy { Form { DestinationSection(cert: cert) }.tabItem { Text("Deployment") } }
+            TabView(selection: $tab) {
+                overview.tabItem { Text("Details") }.tag(0)
+                automation.tabItem { Text("Automation") }.tag(1)
+                if cert.canDeploy { Form { DestinationSection(cert: cert) }.tabItem { Text("Deployment") }.tag(2) }
+                if data.string("env") == "imported" {
+                    Form { ReplacementForm(cert: cert) }.tabItem { Text("Replace") }.tag(4)
+                }
                 Form {
                     let rows = data.rows("history")
                     if rows.isEmpty { Text("No events yet.") }
@@ -128,10 +137,11 @@ struct CertificateView: View {
                         VStack(alignment: .leading) {
                             Text(rows[i].string("action")).bold()
                             Text(rows[i].string("at")).foregroundStyle(.secondary)
+                            if !rows[i].string("detail").isEmpty { Text(rows[i].string("detail")).font(.caption) }
                             if !rows[i].string("error").isEmpty { Text(rows[i].string("error")).foregroundStyle(.red) }
                         }.textSelection(.enabled)
                     }
-                }.tabItem { Text("History") }
+                }.tabItem { Text("History") }.tag(3)
             }.formStyle(.grouped)
             Feedback()
         }
@@ -139,7 +149,7 @@ struct CertificateView: View {
         .interactiveDismissDisabled(library.busy)
         .onAppear { load() }
         .onDisappear { library.notice = "" }
-        .task(id: data.string("notAfter")) {
+        .task(id: data.string("fingerprint")) {
             do { details = try await library.api(route + "inspect", [:]).pretty }
             catch { details = error.localizedDescription }
         }

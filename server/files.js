@@ -126,3 +126,33 @@ async function utility(input, auto) {
 }
 
 module.exports = { atomic, replaceSet, utility, describe };
+
+// Preview and apply re-read the files. Confirm both fingerprints so changes
+// between selecting a file and approving it invalidate the preview.
+function replaceImported(auto, cert, input) {
+  if (cert.env !== 'imported' || cert.revoked) throw new Error('Select an imported certificate.');
+  const dir = auto.directory(cert);
+  const old = new crypto.X509Certificate(fs.readFileSync(path.join(dir, 'cert.pem')));
+  const { certs, privateKey } = readBundle(input);
+  const next = certs[0];
+  if (!privateKey || !next.checkPrivateKey(privateKey)) throw new Error('Supply the matching private key for the replacement.');
+  if (Date.parse(next.validTo) <= Date.now() || Date.parse(next.validFrom) > Date.now()) throw new Error('Replacement is outside its validity period.');
+  const names = (next.subjectAltName || '').split(', ').filter(s => s.startsWith('DNS:')).map(s => s.slice(4).toLowerCase());
+  if (!names.includes(cert.domains[0].toLowerCase())) throw new Error('The new certificate must include ' + cert.domains[0]);
+  const removed = cert.domains.filter(n => !names.includes(n.toLowerCase()));
+  const added = names.filter(n => !cert.domains.includes(n));
+  const preview = { current: describe(old), replacement: describe(next), removed, added };
+  if (!input.apply) return preview;
+  if (input.before !== old.fingerprint256 || input.after !== next.fingerprint256) throw new Error('Files changed. Compare them again.');
+  if (removed.length && !input.acceptRemoved) throw new Error('Confirm the removed DNS names.');
+  const domains = [cert.domains[0], ...names.filter(n => n !== cert.domains[0].toLowerCase())];
+  const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const pem = certs.map(c => c.toString().trim() + '\n').join('');
+  auto.writeCertFiles(cert.folder, domains, key, pem);
+  const destinations = auto.destinations(cert).map(d => ({ ...d, retry: null, verified: null, error: null }));
+  auto.record(cert.id, 'Replaced imported certificate', null, { domains, destinations, delivery: undefined,
+    lastReminder: null, checkedAt: null, monitorError: null, deploymentError: null, exportRetry: null, exportError: null },
+    old.fingerprint256 + ' → ' + next.fingerprint256);
+  return { ok: true };
+}
+module.exports.replaceImported = replaceImported;

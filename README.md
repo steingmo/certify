@@ -26,7 +26,7 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
-## Using Certify 2.1
+## Using Certify 3.0
 
 Certify uses a native SwiftUI interface. Closing the window keeps
 the menu bar monitor running. Quit with ⌘Q. The login agent can still run
@@ -77,7 +77,7 @@ without deploying or replacing the current certificate. Verify a staging
 order before production. Production issuance is subject to rate limits.
 
 Under **Automation**, save a provider, email and renewal preference. The
-user LaunchAgent checks at login and daily at 03:17 when renewal, warnings
+user LaunchAgent checks at login and daily at the local time in Settings (03:17 by default) when renewal, warnings
 or monitoring are enabled. Renewal starts in the last third of the lifetime.
 Check `~/Library/Application Support/Certify/renew.log` and the certificate's
 last 100 events. Prior files, including private keys and old PFX bundles,
@@ -87,6 +87,15 @@ and remove obsolete backups according to your retention needs.
 **Revoke** contacts Let's Encrypt using the saved account key and stops
 automation. Removing a row only stops tracking and removes its associated
 stored passwords. Certificate files remain on disk.
+
+### Replacing an imported certificate
+
+Choose **Replace** on the imported certificate, or select replacement in
+**Certificate tools**. Drop or choose a PFX, P12 or PEM and supply the password
+or separate private key if needed. Compare the old and new fingerprints, dates
+and DNS names. The new certificate must include the original primary name.
+Confirm any lost names explicitly. The replacement preserves bindings, monitoring,
+reminders and history. Deploy the new files separately after review.
 
 ### Deployment
 
@@ -105,6 +114,26 @@ fails, Certify continues with the remaining servers. Use **Retry** on the
 failed server to avoid reissuing the certificate. Removing a destination
 leaves files on that server in place.
 
+Create reusable connections in **Servers**. Host and type stay fixed to avoid
+redirecting existing bindings. DSM credentials are shared through Keychain.
+SSH uses your SSH configuration and Azure uses the signed-in CLI. Use **Test
+connection** to check access before saving. It does not write a certificate
+or execute a custom script and cannot guarantee every required permission.
+
+Use **By server** to audit bindings. **Deploy all** and **Retry failed** show
+the targets before sending private keys. Add a TLS endpoint per destination
+to check trust and the live fingerprint after delivery and daily. **Verify all**
+checks configured endpoints without uploading files. A successful upload is
+shown as deployed until a live check confirms the fingerprint. Older records
+without a known fingerprint may show as out of date until verified or deployed.
+
+After renewal, PFX export and delivery run independently. Failed work is
+checked every 15 minutes with retry delays of 15, 30, 60, 120 and 240 minutes
+while logged in. Retries apply only to the same certificate fingerprint.
+Script retries require explicit opt-in. Review unresolved errors in Activity.
+For nginx and Apache, Certify backs up remote files and attempts to restore
+them if the configuration test or reload fails.
+
 | Destination | Setup |
 | --- | --- |
 | SFTP | Preconfigure noninteractive SSH and trust the host key. Specify an existing writable remote directory. The server must support rename over existing files. |
@@ -119,9 +148,22 @@ External commands time out after two minutes. Remote operations can
 partially complete. Verify service configuration and keep a remote rollback
 copy before first deployment.
 
+### Administration
+
+**Expiry calendar** groups expirations by date. **Activity** searches local
+events recorded from version 3 onward. **Export CSV** saves inventory and
+deployment status. Protect reports and backups because they include hostnames,
+paths and configuration details.
+
+In **Settings**, save or restore a settings backup on the same installation.
+Restore replaces the current inventory and schedule and can reactivate saved
+scripts. Certify saves the previous settings first. Keep separate backups of
+certificate files and keys. The settings file excludes those files, Keychain
+credentials and the activity log. Recheck credentials and bindings after restore.
+
 ### Monitoring and notifications
 
-Set a warning period per certificate (zero disables expiry alerts).
+Set comma-separated reminder days per certificate. Leave the field blank to disable expiry alerts.
 An optional TLS hostname and port, such as `www.example.com:443`, checks
 trust, hostname and the exact leaf fingerprint at each scheduled run.
 This intentionally reports a mismatch if a CDN serves a different leaf.

@@ -5,10 +5,44 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const acme = require('acme-client');
+const state = require('./state');
+function parseDays(text) {
+  if (!text?.trim()) return [];
+  const values = text.split(',').map(v => Number(v.trim()));
+  if (values.some(n => !Number.isInteger(n) || n < 1 || n > 365)) throw new Error('Use comma-separated days from 1 to 365.');
+  return [...new Set(values)].sort((a,b) => b-a);
+}
 const files = require('./files');
 const delivery = require('./delivery');
 
 module.exports = function native(app, auto, startJob) {
+  app.get('/api/control', (req, res) => res.json({ profiles: state.profiles(), schedule: state.settings() }));
+  app.get('/api/activity', (req, res) => res.json({ events: state.activity() }));
+  app.post('/api/profiles', (req, res) => {
+    state.profile(req.body, auto);
+    res.json({ ok: true });
+  });
+  app.post('/api/settings', (req, res) => {
+    const { action, file, time } = req.body;
+    if (action === 'backup') state.backup(file);
+    else if (action === 'restore') state.restore(file, auto);
+    else if (action === 'schedule') {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error('Enter a valid local time.');
+      state.transaction(() => state.write('schedule.json', { time, reminders: parseDays(req.body.reminders) }));
+      auto.syncScheduler();
+      state.audit('Changed daily check time', '', null, time);
+    } else throw new Error('Unknown settings operation.');
+    res.json({ ok: true });
+  });
+  app.post('/api/manage/:id/batch', (req, res) => {
+    const cert = auto.listCertificates().find(c => c.id === req.params.id);
+    const { ids, verify } = req.body;
+    if (!cert || !Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw new Error('Choose destinations.');
+    res.json({ jobId: startJob(log => auto.locked(cert, async current => {
+      await auto.rollout(current, ids, { verify: verify === true, log });
+      return { ok: true };
+    })) });
+  });
   app.post('/api/tools', async (req, res) => {
     res.json(req.body.action === 'tls' ? await delivery.monitor(req.body.host) : await files.utility(req.body, auto));
   });
@@ -48,64 +82,76 @@ module.exports = function native(app, auto, startJob) {
   });
 
   app.post('/api/manage/:id/:action', async (req, res) => {
-    const cert = auto.listCertificates().find(c => c.id === req.params.id);
+    let cert = auto.listCertificates().find(c => c.id === req.params.id);
     if (!cert) throw new Error('Certificate not found.');
     const input = req.body;
     const dir = auto.directory(cert);
     const read = () => fs.readFileSync(path.join(dir, 'cert.pem'));
     const { id, action } = req.params;
-    switch (action) {
-      case 'inspect':
-        return res.json(files.describe(new crypto.X509Certificate(read())));
-      case 'save': {
-        const { providerId, email, monitor, warnDays, autoRenew } = input;
-        if (monitor) delivery.endpoint(monitor);
-        if (!Number.isInteger(warnDays) || warnDays < 0 || warnDays > 365) throw new Error('Warning days must be between 0 and 365.');
-        if (providerId && (!auto.listProviders().some(p => p.id === providerId) || !/^\S+@\S+\.\S+$/.test(email))) throw new Error('Choose a provider and valid email.');
-        if (autoRenew && (!providerId || cert.revoked || cert.env === 'imported')) throw new Error('Automatic renewal requires an active ACME certificate and DNS provider.');
-        auto.updateCertificate(id, { providerId, email, autoRenew, monitor, warnDays,
-          ...(monitor !== cert.monitor && { monitorError: null, checkedAt: null }) });
-        auto.syncScheduler();
-        break;
-      }
-      case 'export': {
-        const file = auto.exportPfx(cert, input.password, input.remember);
-        auto.record(id, 'PFX export', null, { exportError: null });
-        return res.json({ file });
-      }
-      case 'forget':
-        auto.updateCertificate(id, { pfx: false, exportError: null });
-        auto.keychainDelete('pfx-' + id);
-        break;
-      case 'monitor': return res.json(await auto.checkRemote(cert));
-      case 'destination': auto.configureDestination(cert, input); break;
-      case 'remove-destination': auto.configureDestination(cert, input, true); break;
-      case 'deploy':
-        if (!input.destinationId) throw new Error('Choose a saved destination.');
-        await auto.deliver(cert, input.destinationId);
-        break;
-      case 'dry':
-        if (!cert.providerId || cert.env === 'imported' || cert.revoked) throw new Error('Choose a DNS provider for an active ACME certificate.');
-        return res.json({ jobId: startJob(async log => {
-          const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'certify-'));
-          try {
-            await auto.issueWithProvider({ ...cert, env: 'staging', folder }, log);
-            auto.record(id, 'Staging test');
-            return { ok: true };
-          } catch (err) { auto.record(id, 'Staging test', auto.friendlyError(err)); throw err; }
-          finally { fs.rmSync(folder, { recursive: true, force: true }); }
-        }) });
-      case 'revoke': {
-        if (!['production', 'staging'].includes(cert.env) || cert.revoked) throw new Error('Cannot revoke this certificate.');
-        const client = new acme.Client({ directoryUrl: acme.directory.letsencrypt[cert.env], accountKey: await auto.getAccountKey(cert.env) });
-        await client.createAccount({ onlyReturnExisting: true });
-        await client.revokeCertificate(read());
-        auto.record(id, 'Revoked', null, { revoked: true, autoRenew: false, monitor: '', warnDays: 0 });
-        auto.syncScheduler();
-        break;
-      }
-      default: throw new Error('Unknown operation.');
+    if (action === 'deploy') {
+      if (!input.destinationId) throw new Error('Choose a destination.');
+      await auto.deliver(cert, input.destinationId);
+      return res.json({ ok: true });
     }
-    res.json({ ok: true });
+    return auto.locked(cert, async current => {
+      cert = current;
+      switch (action) {
+        case 'replacement': return res.json(files.replaceImported(auto, cert, input));
+        case 'preflight': {
+          const message = await delivery.preflight(cert, input, auto);
+          auto.record(id, 'Connection test', null, {}, message);
+          return res.json({ message });
+        }
+        case 'inspect':
+          return res.json(files.describe(new crypto.X509Certificate(read())));
+        case 'save': {
+          const { providerId, email, monitor, warnDays, autoRenew } = input;
+          if (monitor) delivery.endpoint(monitor);
+          if (!Number.isInteger(warnDays) || warnDays < 0 || warnDays > 365) throw new Error('Warning days must be between 0 and 365.');
+          if (providerId && (!auto.listProviders().some(p => p.id === providerId) || !/^\S+@\S+\.\S+$/.test(email))) throw new Error('Choose a provider and valid email.');
+          if (autoRenew && (!providerId || cert.revoked || cert.env === 'imported')) throw new Error('Automatic renewal requires an active ACME certificate and DNS provider.');
+          const reminders = input.reminders === undefined ? (warnDays ? [warnDays] : []) : parseDays(input.reminders);
+          auto.record(id, 'Updated automation', null, { providerId, email, autoRenew, monitor, warnDays: reminders[0] || 0, reminders,
+            ...(JSON.stringify(reminders) !== JSON.stringify(cert.reminders) && { lastReminder: null }),
+            ...(monitor !== cert.monitor && { monitorError: null, checkedAt: null }) });
+          auto.syncScheduler();
+          break;
+        }
+        case 'export': {
+          const file = auto.exportPfx(cert, input.password, input.remember);
+          auto.record(id, 'PFX export', null, { exportError: null, exportRetry: null });
+          return res.json({ file });
+        }
+        case 'forget':
+          auto.updateCertificate(id, { pfx: false, exportError: null, exportRetry: null });
+          auto.keychainDelete('pfx-' + id);
+          break;
+        case 'monitor': return res.json(await auto.checkRemote(cert));
+        case 'destination': auto.configureDestination(cert, input); auto.syncScheduler(); break;
+        case 'remove-destination': auto.configureDestination(cert, input, true); auto.syncScheduler(); break;
+        case 'dry':
+          if (!cert.providerId || cert.env === 'imported' || cert.revoked) throw new Error('Choose a DNS provider for an active ACME certificate.');
+          return res.json({ jobId: startJob(async log => {
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'certify-'));
+            try {
+              await auto.issueWithProvider({ ...cert, env: 'staging', folder }, log);
+              auto.record(id, 'Staging test');
+              return { ok: true };
+            } catch (err) { auto.record(id, 'Staging test', auto.friendlyError(err)); throw err; }
+            finally { fs.rmSync(folder, { recursive: true, force: true }); }
+          }) });
+        case 'revoke': {
+          if (!['production', 'staging'].includes(cert.env) || cert.revoked) throw new Error('Cannot revoke this certificate.');
+          const client = new acme.Client({ directoryUrl: acme.directory.letsencrypt[cert.env], accountKey: await auto.getAccountKey(cert.env) });
+          await client.createAccount({ onlyReturnExisting: true });
+          await client.revokeCertificate(read());
+          auto.record(id, 'Revoked', null, { revoked: true, autoRenew: false, monitor: '', warnDays: 0 });
+          auto.syncScheduler();
+          break;
+        }
+        default: throw new Error('Unknown operation.');
+      }
+      res.json({ ok: true });
+    });
   });
 };

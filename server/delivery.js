@@ -10,12 +10,19 @@ const formats = ['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem'];
 
 function run(bin, args, input = '') {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', 'ignore', 'ignore'],
+    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', 'ignore', 'pipe'],
       env: { HOME: process.env.HOME, PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } });
+    let diagnostic = '';
+    child.stderr.on('data', chunk => {
+      if (!['/usr/bin/ssh', '/usr/bin/sftp'].includes(bin)) return;
+      const allowed = /permission denied|host key verification failed|connection (refused|timed out)|could not resolve hostname|no such file|configuration file .* test failed|syntax error|previous files restored|rollback needs attention|a password is required/ig;
+      const messages = chunk.toString().replace(/configuration file .* test failed/ig, 'configuration file test failed').match(allowed);
+      if (messages) diagnostic = (diagnostic + ' ' + messages.join('. ')).slice(-300);
+    });
     child.on('error', reject);
     child.stdin.on('error', reject);
     child.stdin.end(input);
-    child.on('close', code => code === 0 ? resolve() : reject(new Error(path.basename(bin) + ' failed. Check permissions, connection and target configuration.')));
+    child.on('close', code => code === 0 ? resolve() : reject(new Error(path.basename(bin) + ' failed.' + (diagnostic || ' Check permissions, connection and target configuration.'))));
   });
 }
 
@@ -58,6 +65,7 @@ async function synology(host, target, dir, login) {
     const { certificates } = await post({ api: 'SYNO.Core.Certificate.CRT', method: 'list', version: 1, _sid: sid });
     const matches = certificates.filter(c => c.desc === target);
     if (matches.length !== 1) throw new Error('Expected one DSM certificate with this description.');
+    if (!dir) return;
     const form = new FormData();
     for (const [field, file] of [['key', 'privkey.pem'], ['cert', 'cert.pem'], ['inter_cert', 'chain.pem']]) {
       form.append(field, new Blob([fs.readFileSync(path.join(dir, file))]), file);
@@ -95,6 +103,73 @@ function account(certId, destinationId) {
   return 'dsm-' + certId + (destinationId && destinationId !== 'legacy' ? '-' + destinationId : '');
 }
 
+function dsmLogin(cert, dest, auto) {
+  if (dest.profileId) {
+    const state = require('./state');
+    if (!state.profiles().some(p => p.id === dest.profileId && p.host === dest.host && p.kind === 'synology')) throw new Error('Missing DSM profile.');
+    return auto.keychainGet(state.profileAccount(dest.profileId));
+  }
+  return auto.keychainGet(account(cert.id, dest.id));
+}
+
+const services = {
+  nginx: ['nginx -t', 'systemctl reload nginx'],
+  apache: ['apachectl configtest', 'systemctl reload apache2'],
+};
+
+async function preflight(cert, dest, auto, execute = run) {
+  const { host, kind, target } = dest;
+  if (!kind) throw new Error('Choose a destination type.');
+  validate(dest);
+  if (kind === 'script') return 'Executable is accessible. It was not run.';
+  if (kind === 'synology') {
+    const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
+    const login = dest.profileId ? dsmLogin(cert, dest, auto) : dest.user && dest.password ?
+      { user: dest.user, password: dest.password } : previous && dsmLogin(cert, previous, auto);
+    await synology(host, target, null, login);
+    return 'DSM login and certificate description verified.';
+  }
+  if (kind === 'azure') {
+    await execute('az', ['keyvault', 'certificate', 'list', '--vault-name', host, '--query', '[0].id']);
+    return 'Azure vault listing succeeded. Import rights require a live deployment.';
+  }
+  if (kind === 'sftp') {
+    await execute('/usr/bin/sftp', [...sshOptions, '-b', '-', host], 'cd ' + target + '\npwd\n');
+    return 'SFTP directory is accessible. No files were written.';
+  }
+  let command;
+  if (services[kind]) {
+    const [test, reload] = services[kind];
+    command = 'test -d ' + target + ' && test -w ' + target + ' && sudo -n -l ' + test + ' && sudo -n -l ' + reload;
+  } else {
+    const check = kind === 'iis'
+      ? "Import-Module WebAdministration; if (@(Get-WebBinding -Protocol https -HostHeader '" + target + "').Count -ne 1) {exit 1}"
+      : "Import-Module RemoteDesktop; Get-RDCertificate -Role " + target;
+    command = 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ' + Buffer.from("$ErrorActionPreference='Stop'; " + check, 'utf16le').toString('base64');
+  }
+  await execute('/usr/bin/ssh', [...sshOptions, host, command]);
+  return services[kind] ? 'SSH, writable directory and sudo permissions verified.' : 'SSH and Windows target verified. No certificate was written.';
+}
+
+// The four uploads remain staged until all backups exist. Restore on a
+// failed move, configuration test or reload, including a partial first install.
+function activate(kind, target, suffix) {
+  const [test, reload] = services[kind];
+  return [
+    'set -eu', 'umask 077', 'cd ' + target, 'backup=.certify-backup' + suffix,
+    'mkdir "$backup"', 'files="' + formats.join(' ') + '"',
+    'for f in $files; do test -f "$f"' + suffix + '; test ! -L "$f"; if test -e "$f"; then test -f "$f"; cp -p "$f" "$backup/$f"; fi; done',
+    'rollback() { trap - EXIT HUP INT TERM; set +e; failed=0;',
+    'for f in $files; do if test -f "$backup/$f"; then cp -p "$backup/$f" "$f" || failed=1; else rm -f "$f" || failed=1; fi; rm -f "$f"' + suffix + '; done;',
+    'sudo -n ' + test + ' && sudo -n ' + reload + ' || failed=1;',
+    'if test "$failed" = 0; then echo "Previous files restored" >&2; else echo "Rollback needs attention" >&2; fi; exit 1; }',
+    'trap rollback EXIT HUP INT TERM',
+    'for f in $files; do mv -f "$f"' + suffix + ' "$f"; done',
+    'sudo -n ' + test, 'sudo -n ' + reload,
+    'trap - EXIT HUP INT TERM', 'rm -rf "$backup"',
+  ].join('\n');
+}
+
 async function deploy(cert, auto, execute = run) {
   const { kind, host, target } = cert.delivery || {};
   if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Deployment requires a non-staging, active certificate and a saved destination.');
@@ -106,7 +181,7 @@ async function deploy(cert, auto, execute = run) {
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||
       new crypto.X509Certificate(read('fullchain.pem')).fingerprint256 !== leaf.fingerprint256) throw new Error('Check certificate validity and key before deploying.');
   if (kind === 'script') return execute(target, [dir, cert.domains[0]]);
-  if (kind === 'synology') return synology(host, target, dir, auto.keychainGet(account(cert.id, cert.delivery.id)));
+  if (kind === 'synology') return synology(host, target, dir, dsmLogin(cert, cert.delivery, auto));
   if (kind === 'azure') {
     const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'certify-'));
     const file = path.join(tmp, 'bundle.pem');
@@ -127,10 +202,9 @@ async function deploy(cert, auto, execute = run) {
   const suffix = '.' + crypto.randomUUID();
   const batch = formats.flatMap(f => ['put "' + dir + '/' + f + '" ' + target + '/' + f + suffix,
     'chmod ' + (f === 'privkey.pem' ? '600' : '644') + ' ' + target + '/' + f + suffix])
-    .concat(formats.map(f => 'rename ' + target + '/' + f + suffix + ' ' + target + '/' + f)).join('\n');
+    .concat(services[kind] ? [] : formats.map(f => 'rename ' + target + '/' + f + suffix + ' ' + target + '/' + f)).join('\n');
   await execute('/usr/bin/sftp', [...sshOptions, '-b', '-', host], batch + '\n');
-  const reload = { nginx: 'sudo -n nginx -t && sudo -n systemctl reload nginx', apache: 'sudo -n apachectl configtest && sudo -n systemctl reload apache2' };
-  if (reload[kind]) await execute('/usr/bin/ssh', [...sshOptions, host, reload[kind]]);
+  if (services[kind]) await execute('/usr/bin/ssh', [...sshOptions, host, activate(kind, target, suffix)]);
 }
 
 function endpoint(address) {
@@ -183,4 +257,4 @@ async function alert(auto, message, test = false) {
   if (errors.length) throw new Error(errors.join(', '));
 }
 
-module.exports = { account, validate, deploy, monitor, endpoint, alert };
+module.exports = { preflight, activate, account, validate, deploy, monitor, endpoint, alert };

@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct ToolsView: View {
     @EnvironmentObject var library: Library
+    @State private var replacementID = ""
     @State private var action = "inspect"
     @State private var returnToDeployments = false
     @State private var file = ""
@@ -13,7 +14,7 @@ struct ToolsView: View {
     @State private var domains = ""
     @State private var host = ""
     @State private var output = ""
-    let choices = ["inspect": "Inspect and verify", "import": "Import to dashboard", "pem": "Export PEM",
+    let choices = ["replace": "Replace existing certificate", "inspect": "Inspect and verify", "import": "Import to dashboard", "pem": "Export PEM",
                    "pfx": "Export Windows PFX", "der": "Export DER", "cer": "Export CER", "csr": "Generate CSR", "tls": "Check remote TLS"]
     func run() {
         var path = ""
@@ -42,7 +43,14 @@ struct ToolsView: View {
                 Picker("Tool", selection: $action) {
                     ForEach(choices.keys.sorted(), id: \.self) { value in Text(choices[value]!).tag(value) }
                 }.onChange(of: action) { _ in output = "" }
-                if action == "tls" { FormInput("Server", text: $host, hint: "www.example.com:443") }
+                if action == "replace" {
+                    Picker("Imported certificate", selection: $replacementID) {
+                        Text("Choose a certificate").tag("")
+                        ForEach(library.certificates.filter { $0.data.string("env") == "imported" }) { c in
+                            Text(c.name + " · " + String(c.data.string("notAfter").prefix(10))).tag(c.id)
+                        }
+                    }
+                } else if action == "tls" { FormInput("Server", text: $host, hint: "www.example.com:443") }
                 else if action == "csr" { FormInput("DNS names", text: $domains, hint: "example.com, *.example.com") }
                 else {
                     HStack {
@@ -58,13 +66,17 @@ struct ToolsView: View {
                     if action == "pem" { Toggle("Include unencrypted private key", isOn: $includeKey) }
                     if action == "import" { Text("Copies the certificate and any supplied key to Application Support. Imported keys are stored unencrypted with owner-only permissions.") }
                 }
-                HStack {
+                if action != "replace" { HStack {
                     Button(choices[action]!) { run() }.buttonStyle(.borderedProminent)
                         .disabled(action == "tls" ? host.isEmpty : action == "csr" ? domains.isEmpty : file.isEmpty)
                     if action == "inspect" && !file.isEmpty {
                         Button("Import to dashboard…") { action = "import" }
                     }
                 }
+                }
+            }
+            if action == "replace", let c = library.certificates.first(where: { $0.id == replacementID }) {
+                ReplacementForm(cert: c).id(c.id)
             }
             if !output.isEmpty {
                 Section("Result") { Text(output).font(.body.monospaced()).textSelection(.enabled) }
@@ -81,8 +93,10 @@ struct ToolsView: View {
         .onChange(of: key) { _ in output = "" }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first, first.isFileURL else { return false }
-            action = "inspect"; file = first.path; key = ""; password = ""; output = ""
-            run()
+            if action == "replace" { return false }
+            if action != "import" { action = "inspect" }
+            file = first.path; key = ""; password = ""; output = ""
+            if action == "inspect", !["pfx", "p12"].contains(first.pathExtension.lowercased()) { run() }
             return true
         }
     }

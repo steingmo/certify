@@ -6,6 +6,7 @@
  * provider secrets and remembered PFX passwords live in the Keychain).
  */
 
+const state = require('./state');
 const path = require('path');
 const fs = require('fs');
 const { atomic, replaceSet } = require('./files');
@@ -126,26 +127,30 @@ const listProviders = () => readJson('providers.json');
 const listCertificates = () => readJson('certificates.json');
 
 function addProvider({ type, name, values }) {
-  const def = Object.hasOwn(dnsProviders, type) && dnsProviders[type];
-  if (!def) throw new Error('Unknown DNS provider.');
-  const config = {};
-  const secrets = {};
-  for (const f of def.fields) {
-    const v = String((values || {})[f.key] || '').trim();
-    if (!v) throw new Error(`${f.label} is required.`);
-    (f.secret ? secrets : config)[f.key] = v;
-  }
-  const entry = { id: crypto.randomUUID(), type, name: String(name || '').trim() || def.label, config };
-  keychainSet(entry.id, secrets);
-  writeJson('providers.json', [...listProviders(), entry]);
-  return entry;
+  return state.transaction(() => {
+    const def = Object.hasOwn(dnsProviders, type) && dnsProviders[type];
+    if (!def) throw new Error('Unknown DNS provider.');
+    const config = {};
+    const secrets = {};
+    for (const f of def.fields) {
+      const v = String((values || {})[f.key] || '').trim();
+      if (!v) throw new Error(`${f.label} is required.`);
+      (f.secret ? secrets : config)[f.key] = v;
+    }
+    const entry = { id: crypto.randomUUID(), type, name: String(name || '').trim() || def.label, config };
+    keychainSet(entry.id, secrets);
+    writeJson('providers.json', [...listProviders(), entry]);
+    return entry;
+  });
 }
 
 function removeProvider(id) {
-  const user = listCertificates().find((c) => c.providerId === id);
-  if (user) throw new Error(`Used by ${user.domains[0]} — remove that certificate first.`);
-  writeJson('providers.json', listProviders().filter((p) => p.id !== id));
-  keychainDelete(id);
+  return state.transaction(() => {
+    const user = listCertificates().find((c) => c.providerId === id);
+    if (user) throw new Error(`Used by ${user.domains[0]} — remove that certificate first.`);
+    writeJson('providers.json', listProviders().filter((p) => p.id !== id));
+    keychainDelete(id);
+  });
 }
 
 function directory(cert) {
@@ -153,35 +158,46 @@ function directory(cert) {
 }
 
 function addCertificate(fields) {
-  const list = listCertificates();
-  const prior = list.find(c => directory(c) === directory(fields) && c.env === fields.env);
-  const entry = { id: prior?.id || crypto.randomUUID(), history: prior?.history || [], autoRenew: false, ...fields };
-  writeJson('certificates.json', [...list.filter(c => c !== prior), entry]);
-  syncScheduler();
-  return entry;
+  return state.transaction(() => {
+    const list = listCertificates();
+    const prior = list.find(c => directory(c) === directory(fields) && c.env === fields.env);
+    const reminders = fields.warnDays !== undefined ? (fields.warnDays ? [fields.warnDays] : []) : state.settings().reminders;
+    const entry = { reminders, warnDays: reminders[0] || 0, id: prior?.id || crypto.randomUUID(), history: prior?.history || [], autoRenew: false, ...fields };
+    writeJson('certificates.json', [...list.filter(c => c !== prior), entry]);
+    state.audit(fields.env === 'imported' ? 'Imported certificate' : 'Registered certificate', fields.domains[0]);
+    syncScheduler();
+    return entry;
+  });
 }
 
-function record(id, action, error = null, extra = {}) {
-  const cert = listCertificates().find(c => c.id === id);
-  if (!cert) return;
-  const at = new Date().toISOString();
-  const history = [{ at, action, error }, ...(cert.history || [])].slice(0, 100);
-  updateCertificate(id, { history, ...extra });
+function record(id, action, error = null, extra = {}, detail = "") {
+  return state.transaction(() => {
+    const cert = listCertificates().find(c => c.id === id);
+    if (!cert) return;
+    const at = new Date().toISOString();
+    state.audit(action, cert.domains[0], error, detail);
+    const history = [{ at, action, error, detail }, ...(cert.history || [])].slice(0, 100);
+    updateCertificate(id, { history, ...extra });
+  });
 }
 
 function updateCertificate(id, patch) {
-  writeJson('certificates.json', listCertificates().map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  return state.transaction(() => {
+    writeJson('certificates.json', listCertificates().map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  });
 }
 
 function removeCertificate(id) {
-  const cert = listCertificates().find(c => c.id === id);
-  if (cert) for (const dest of destinations(cert)) {
-    if (dest.kind === 'synology') keychainDelete(delivery.account(id, dest.id));
-  }
-  writeJson('certificates.json', listCertificates().filter((c) => c.id !== id));
+  return state.transaction(() => {
+    const cert = listCertificates().find(c => c.id === id);
+    if (cert) for (const dest of destinations(cert)) {
+      if (dest.kind === 'synology') keychainDelete(delivery.account(id, dest.id));
+    }
+    writeJson('certificates.json', listCertificates().filter((c) => c.id !== id));
 
-  keychainDelete(`pfx-${id}`);
-  syncScheduler();
+    keychainDelete(`pfx-${id}`);
+    syncScheduler();
+  });
 }
 
 function rememberPfxPassword(certificateId, password) {
@@ -194,7 +210,7 @@ function certificateInfo(cert) {
   try {
     const pem = fs.readFileSync(path.join(cert.folder, sanitizeFolderName(cert.domains[0]), 'cert.pem'));
     const info = acme.crypto.readCertificateInfo(pem);
-    return { notBefore: info.notBefore, notAfter: info.notAfter };
+    return { notBefore: info.notBefore, notAfter: info.notAfter, fingerprint: new crypto.X509Certificate(pem).fingerprint256 };
   } catch {
     return null;
   }
@@ -214,7 +230,7 @@ function isDue(info) {
 // of a shared record set needs it; per-zone locks if many parallel jobs appear.
 let providerChain = Promise.resolve();
 function serial(fn) {
-  const run = providerChain.then(fn);
+  const run = providerChain.then(() => state.exclusive('DNS', fn, 120000));
   providerChain = run.catch(() => {});
   return run;
 }
@@ -321,55 +337,116 @@ function deliveryFields(rows) {
 }
 
 function configureDestination(cert, input, remove = false) {
-  const rows = destinations(cert);
-  const previous = rows.find(d => d.id === input.destinationId);
-  if ((remove || input.destinationId) && !previous) throw new Error('Destination no longer exists.');
-  const id = previous?.id || crypto.randomUUID();
-  const account = delivery.account(cert.id, id);
-  const { kind, host, target, user, password } = input;
-  if (!remove) {
-    if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Choose a destination for an active production or imported certificate.');
-    const next = { id, kind, host, target };
-    delivery.validate(next);
-    if (rows.some(d => d.id !== id && d.kind === kind && d.host === host && d.target === target)) throw new Error('This destination already exists.');
-    if (kind === 'synology') {
-      if (user && password) module.exports.keychainSet(account, { user, password });
-      else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
-        throw new Error('Enter both DSM username and password for this host.');
+  return state.transaction(() => {
+    const rows = destinations(cert);
+    const previous = rows.find(d => d.id === input.destinationId);
+    if ((remove || input.destinationId) && !previous) throw new Error('Destination no longer exists.');
+    const id = previous?.id || crypto.randomUUID();
+    const account = delivery.account(cert.id, id);
+    const { kind, host, target, user, password } = input;
+    if (!remove) {
+      if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Choose a destination for an active production or imported certificate.');
+      const next = { id, kind, host, target, endpoint: input.endpoint || '', retryScript: kind === 'script' && input.retryScript === true };
+      if (next.endpoint) delivery.endpoint(next.endpoint);
+      if (input.profileId) {
+        const profile = state.profiles().find(p => p.id === input.profileId && p.host === host && p.kind === kind);
+        if (!profile) throw new Error('Select a valid server profile.');
+        next.profileId = profile.id;
       }
-    }
-    if (previous) rows[rows.indexOf(previous)] = next;
-    else rows.push(next);
-  } else rows.splice(rows.indexOf(previous), 1);
-  updateCertificate(cert.id, deliveryFields(rows));
-  if (previous?.kind === 'synology' && (remove || kind !== 'synology')) module.exports.keychainDelete(account);
+      if (previous && previous.kind === kind && previous.host === host && previous.target === target) {
+        Object.assign(next, { lastRun: previous.lastRun, fingerprint: previous.fingerprint });
+        if ((previous.endpoint || '') === next.endpoint) {
+          Object.assign(next, { verified: previous.verified, checkedAt: previous.checkedAt, error: previous.error });
+          if (kind !== 'script' || next.retryScript) next.retry = previous.retry;
+        }
+      }
+      delivery.validate(next);
+      if (rows.some(d => d.id !== id && d.kind === kind && d.host === host && d.target === target)) throw new Error('This destination already exists.');
+      if (kind === 'synology' && !next.profileId) {
+        if (user && password) module.exports.keychainSet(account, { user, password });
+        else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
+          throw new Error('Enter both DSM username and password for this host.');
+        }
+      }
+      if (previous) rows[rows.indexOf(previous)] = next;
+      else rows.push(next);
+    } else rows.splice(rows.indexOf(previous), 1);
+    updateCertificate(cert.id, deliveryFields(rows));
+    state.audit(remove ? 'Removed destination' : 'Saved destination', cert.domains[0], null, remove ? previous.host : host);
+    if (previous?.kind === 'synology' && !previous.profileId && (remove || kind !== 'synology' || input.profileId)) module.exports.keychainDelete(account);
+  });
 }
 
-async function deliver(cert, destinationId) {
-  const selected = destinations(cert).filter(d => !destinationId || d.id === destinationId);
-  if (!selected.length) throw new Error('Choose a saved destination.');
+function retryState(previous, fingerprint) {
+  const count = (previous?.count || 0) + 1;
+  const minutes = [15, 30, 60, 120, 240][count - 1];
+  return { count, fingerprint, at: minutes ? new Date(Date.now() + minutes * 60000).toISOString() : null };
+}
+
+function locked(cert, work) {
+  return state.exclusive('certificate:' + directory(cert), async () => {
+    const current = listCertificates().find(c => c.id === cert.id);
+    if (!current || directory(current) !== directory(cert)) throw new Error('The certificate changed. Refresh and try again.');
+    return work(current);
+  });
+}
+
+async function checkEndpoint(address, fingerprint, attempts = 1) {
+  for (let i = 1; ; i++) {
+    try { return await delivery.monitor(address, fingerprint); }
+    catch (err) {
+      if (i >= attempts) throw err;
+      await sleep(2000 * i);
+    }
+  }
+}
+
+async function rollout(cert, ids, { verify = false, automatic = false, retry = false, log = () => {} } = {}) {
+  const rows = destinations(cert);
+  const selected = ids ? ids.map(id => rows.find(d => d.id === id)) : rows;
+  if (!selected.length || selected.some(d => !d)) throw new Error('Choose a saved destination.');
+  if (cert.revoked || cert.env === 'staging') throw new Error('Cannot deploy staging or revoked certificates.');
+  const fingerprint = certificateInfo(cert)?.fingerprint;
+  if (!fingerprint) throw new Error('Certificate is missing.');
   const errors = [];
   for (const dest of selected) {
-    // Never deploy to a destination removed or edited during renewal.
-    const current = listCertificates().find(c => c.id === cert.id);
-    const unchanged = d => d.id === dest.id && d.kind === dest.kind && d.host === dest.host && d.target === dest.target;
-    if (!current || current.revoked || !destinations(current).some(unchanged)) {
-      errors.push('Destination changed. Check the saved settings.');
-      continue;
+    const name = (dest.host || dest.target || dest.kind) + (dest.host && dest.target ? ' · ' + dest.target : '');
+    const next = { ...dest, verified: null };
+    const onlyCheck = verify || (retry && dest.fingerprint === fingerprint && dest.endpoint);
+    log((onlyCheck ? 'Checking ' : 'Deploying to ') + name);
+    if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
+    try {
+      if (!onlyCheck) {
+        await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]),
+          () => delivery.deploy({ ...cert, delivery: dest }, module.exports), 120000);
+        next.lastRun = new Date().toISOString();
+        next.fingerprint = fingerprint;
+      }
+      if (dest.endpoint) {
+        log('Checking TLS at ' + dest.endpoint);
+        await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : 3);
+        next.verified = fingerprint;
+        next.checkedAt = new Date().toISOString();
+      } else if (onlyCheck) throw new Error('Set a TLS address first.');
+      next.error = null;
+      next.retry = null;
+    } catch (err) {
+      next.error = friendlyError(err);
+      if (onlyCheck || next.fingerprint === fingerprint) next.checkedAt = new Date().toISOString();
+      errors.push(name + ' — ' + next.error);
+      if (automatic && (dest.kind !== 'script' || dest.retryScript)) next.retry = retryState(retry ? dest.retry : null, fingerprint);
+      else if (!onlyCheck) next.retry = null;
     }
-    let error = null;
-    const name = dest.host || dest.target || dest.kind;
-    try { await delivery.deploy({ ...current, delivery: dest }, module.exports); }
-    catch (err) {
-      error = friendlyError(err);
-      errors.push(name + ' — ' + error);
-    }
-    const latest = listCertificates().find(c => c.id === cert.id);
-    if (!latest) continue;
-    const rows = destinations(latest).map(d => unchanged(d) ? { ...d, error, lastRun: new Date().toISOString() } : d);
-    record(cert.id, 'Deployment · ' + name, error, deliveryFields(rows));
+    rows[rows.findIndex(d => d.id === dest.id)] = next;
+    record(cert.id, (onlyCheck ? 'Verify' : 'Deploy') + ' · ' + name, next.error, deliveryFields(rows),
+      [fingerprint, next.verified ? 'Verified live' : '', next.retry?.at ? 'Retry ' + next.retry.at : ''].filter(Boolean).join(' · '));
+    log(name + (next.error ? ' — ' + next.error : next.verified ? ' — Verified live' : ' — Deployed'));
   }
   if (errors.length) throw new Error(errors.join(' · '));
+}
+
+function deliver(cert, destinationId) {
+  return locked(cert, c => rollout(c, destinationId ? [destinationId] : null));
 }
 
 async function checkRemote(cert) {
@@ -377,61 +454,125 @@ async function checkRemote(cert) {
   try {
     const leaf = new crypto.X509Certificate(fs.readFileSync(path.join(directory(cert), 'cert.pem')));
     const result = await delivery.monitor(cert.monitor, leaf.fingerprint256);
-    updateCertificate(cert.id, { checkedAt: at, monitorError: null });
+    record(cert.id, 'TLS check', null, { checkedAt: at, monitorError: null }, cert.monitor);
     return result;
   } catch (err) {
-    updateCertificate(cert.id, { checkedAt: at, monitorError: friendlyError(err) });
+    record(cert.id, 'TLS check', friendlyError(err), { checkedAt: at, monitorError: friendlyError(err) }, cert.monitor);
     throw err;
   }
 }
 
-async function renewCertificate(cert, log = () => {}) {
-  let result;
+function attemptExport(cert, retry = false) {
+  const fingerprint = certificateInfo(cert)?.fingerprint;
   try {
-    if (cert.revoked || cert.env === 'imported' || !cert.providerId) throw new Error('Select a DNS provider for an active certificate.');
-    const password = cert.pfx && pfxPassword(cert);
-    // Older staging entries point at the production directory. Only read
-    // there until the first successful renewal into the isolated folder.
-    const folder = cert.env === 'staging' && !cert.isolated ? path.join(cert.folder, '.staging') : cert.folder;
-    result = await module.exports.issueWithProvider({ ...cert, folder }, log);
-    cert = { ...cert, folder, isolated: true };
-    record(cert.id, 'Renewal', null, { folder, isolated: true, lastRun: new Date().toISOString(), lastError: null });
-    if (password) {
-      exportPfx(cert, password, false);
-      record(cert.id, 'PFX export', null, { exportError: null });
-    }
+    exportPfx(cert, pfxPassword(cert), false);
+    record(cert.id, 'PFX export', null, { exportError: null, exportRetry: null });
+    return null;
   } catch (err) {
     const error = friendlyError(err);
-    record(cert.id, result ? 'PFX export' : 'Renewal', error, result ? { exportError: error } : { lastRun: new Date().toISOString(), lastError: error });
-    return { cert, ok: false, error: result ? 'Renewed, but PFX export failed: ' + error : error };
+    record(cert.id, 'PFX export', error, { exportError: error, exportRetry: retryState(retry ? cert.exportRetry : null, fingerprint) });
+    return error;
+  }
+}
+
+async function renew(cert, log) {
+  if (cert.revoked || cert.env === 'imported' || !cert.providerId) throw new Error('Select a DNS provider for an active certificate.');
+  const folder = cert.env === 'staging' && !cert.isolated ? path.join(cert.folder, '.staging') : cert.folder;
+  let result;
+  try {
+    result = await module.exports.issueWithProvider({ ...cert, folder }, log);
+  } catch (err) {
+    const error = friendlyError(err);
+    record(cert.id, 'Renewal', error, { lastRun: new Date().toISOString(), lastError: error });
+    return { cert, ok: false, error };
+  }
+  cert = { ...cert, folder, isolated: true };
+  record(cert.id, 'Renewal', null, { folder, isolated: true, lastRun: new Date().toISOString(), lastError: null });
+  const errors = [];
+  if (cert.pfx) {
+    const error = attemptExport(cert);
+    if (error) errors.push('PFX export failed: ' + error);
   }
   if (destinations(cert).length) {
-    try { await deliver(cert); }
-    catch (err) { return { cert, ok: false, error: 'Renewed, but deployment failed: ' + friendlyError(err) }; }
+    try { await rollout(cert, null, { automatic: true, log }); }
+    catch (err) { errors.push('deployment failed: ' + friendlyError(err)); }
+  }
+  if (errors.length) {
+    syncScheduler();
+    return { cert, ok: false, error: 'Renewed, but ' + errors.join(' · ') };
   }
   return { cert, ok: true, notAfter: result.notAfter };
 }
 
-async function renewDue(log = () => {}) {
+function renewCertificate(cert, log = () => {}) {
+  return locked(cert, current => renew(current, log));
+}
+
+function retryDue(task, info) {
+  return task?.at && info?.fingerprint && task.fingerprint === info.fingerprint && Date.parse(task.at) <= Date.now();
+}
+
+async function scheduled(cert, daily, log, results, messages) {
+  if (cert.revoked) return;
+  const info = certificateInfo(cert);
+  const renewing = daily && cert.autoRenew && isDue(info);
+  if (renewing) {
+    const result = await renew(cert, log);
+    results.push(result);
+    messages.push(result.ok ? 'Renewed until ' + new Date(result.notAfter).toLocaleDateString() : result.error);
+  } else {
+    if (cert.pfx && retryDue(cert.exportRetry, info)) messages.push(attemptExport(cert, true) || 'PFX export recovered.');
+    const ids = destinations(cert).filter(d => retryDue(d.retry, info)).map(d => d.id);
+    if (ids.length) {
+      try {
+        await rollout(cert, ids, { automatic: true, retry: true, log });
+        messages.push('Recovered ' + ids.length + ' failed deliveries.');
+      } catch (err) { messages.push(friendlyError(err)); }
+    }
+    if (daily) {
+      const checks = destinations(cert).filter(d => d.endpoint && !d.retry?.at && !ids.includes(d.id)).map(d => d.id);
+      if (checks.length) {
+        try { await rollout(cert, checks, { verify: true, log }); } catch (err) { messages.push(friendlyError(err)); }
+      }
+      const days = info ? Math.ceil((Date.parse(info.notAfter) - Date.now()) / 86400000) : -1;
+      const thresholds = cert.reminders || (cert.warnDays ? [cert.warnDays] : []);
+      const milestone = thresholds.filter(n => days <= n).sort((a,b) => a-b)[0];
+      const marker = [info?.fingerprint, days <= 0 ? 'expired' : milestone].join('/');
+      if (milestone && cert.lastReminder !== marker) {
+        messages.push(info ? (days <= 0 ? 'Expired ' : 'Expires ') + new Date(info.notAfter).toLocaleDateString() : 'Certificate files are missing.');
+        updateCertificate(cert.id, { lastReminder: marker });
+      }
+    }
+  }
+  if (daily && cert.monitor) {
+    try { await checkRemote(cert); } catch (err) { messages.push('TLS check: ' + friendlyError(err)); }
+  }
+}
+
+async function renewDue(log = () => {}, timed = false) {
   const results = [];
+  const now = new Date();
+  const [h, m] = state.settings().time.split(':').map(Number);
+  const boundary = new Date(now);
+  boundary.setHours(h, m, 0, 0);
+  if (boundary > now) boundary.setDate(boundary.getDate() - 1);
   for (const cert of listCertificates()) {
     if (cert.revoked) continue;
-    const info = certificateInfo(cert);
     const messages = [];
-    if (cert.autoRenew && isDue(info)) {
-      const result = await renewCertificate(cert, log);
-      results.push(result);
-      messages.push(result.ok ? 'Renewed until ' + new Date(result.notAfter).toLocaleDateString() : result.error);
-    } else if (cert.warnDays && (!info || Date.parse(info.notAfter) - Date.now() <= cert.warnDays * 86400000)) {
-      messages.push(info ? 'Expires ' + new Date(info.notAfter).toLocaleDateString() : 'Certificate files are missing.');
-    }
-    if (cert.monitor) {
-      try { await checkRemote(cert); } catch (err) { messages.push('TLS check: ' + friendlyError(err)); }
+    try {
+      await locked(cert, async current => {
+        const daily = !timed || !current.lastScheduled || Date.parse(current.lastScheduled) < boundary.getTime();
+        await scheduled(current, daily, log, results, messages);
+        if (daily && timed) updateCertificate(current.id, { lastScheduled: new Date().toISOString() });
+      });
+    } catch (err) {
+      if (err.code === 'BUSY') { log('Busy, will check again: ' + cert.domains[0]); continue; }
+      messages.push(friendlyError(err));
     }
     for (const message of messages) {
       const text = cert.domains[0] + ' — ' + message;
       log(text);
-      try { await delivery.alert(module.exports, text); }
+      try { await delivery.alert(module.exports, text); state.audit('Notification', cert.domains[0], null, message); }
       catch (err) { record(cert.id, 'Notification', friendlyError(err)); log(friendlyError(err)); }
     }
   }
@@ -454,6 +595,7 @@ let schedulerStatus = { installed: false, error: null };
 const xml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function agentPlist() {
+  const [hour, minute] = state.settings().time.split(':').map(Number);
   const log = path.join(DATA_DIR, 'renew.log');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -468,8 +610,9 @@ function agentPlist() {
   </array>
   <key>EnvironmentVariables</key>
   <dict><key>CERTIFY_DATA_DIR</key><string>${xml(DATA_DIR)}</string></dict>
+  <key>StartInterval</key><integer>900</integer>
   <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>17</integer></dict>
+  <dict><key>Hour</key><integer>${hour}</integer><key>Minute</key><integer>${minute}</integer></dict>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>${xml(log)}</string>
   <key>StandardErrorPath</key><string>${xml(log)}</string>
@@ -485,8 +628,8 @@ function agentPlist() {
  */
 function syncScheduler() {
   const domain = `gui/${process.getuid()}`;
-  if (process.env.CERTIFY_NO_SCHEDULER) return schedulerStatus;
-  const wanted = listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays));
+  if (process.env.CERTIFY_NO_SCHEDULER || process.argv.includes('--renew')) return schedulerStatus;
+  const wanted = listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
   const loaded = () => {
     try { execFileSync('/bin/launchctl', ['print', `${domain}/${AGENT_LABEL}`], { stdio: 'ignore' }); return true; } catch { return false; }
   };
@@ -497,7 +640,11 @@ function syncScheduler() {
       schedulerStatus = { installed: true, error: null };
       return schedulerStatus;
     }
-    if (loaded()) execFileSync('/bin/launchctl', ['bootout', `${domain}/${AGENT_LABEL}`], { stdio: 'ignore' });
+    if (loaded()) {
+      const job = execFileSync('/bin/launchctl', ['print', domain + '/' + AGENT_LABEL], { encoding: 'utf8' });
+      if (/state = running/.test(job)) throw new Error('A scheduled check is running. Save settings again when it finishes.');
+      execFileSync('/bin/launchctl', ['bootout', `${domain}/${AGENT_LABEL}`], { stdio: 'ignore' });
+    }
     if (!wanted) {
       fs.rmSync(AGENT_PLIST, { force: true });
       schedulerStatus = { installed: false, error: null };
@@ -514,7 +661,7 @@ function syncScheduler() {
 }
 
 module.exports = {
-  DATA_DIR, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
+  DATA_DIR, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
   getAccountKey,
   friendlyError,
