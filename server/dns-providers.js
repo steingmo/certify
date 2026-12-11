@@ -98,6 +98,7 @@ async function azureWrite(set, values) {
 /* -------------------------------------------------------- providers */
 
 const providers = {
+  ...require("./extra-dns"),
   dnsmadeeasy: {
     label: 'DNS Made Easy',
     fields: [

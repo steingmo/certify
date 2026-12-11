@@ -8,6 +8,7 @@ final class ServerManager: ObservableObject {
     @Published var url: URL?
     @Published var errorMessage: String?
 
+    let token = UUID().uuidString + UUID().uuidString
     private var process: Process?
     private var started = false
 
@@ -28,9 +29,10 @@ final class ServerManager: ObservableObject {
 
         // Persistent state lives in Application Support — the signed app
         // bundle itself must never be written to.
-        let dataDir = FileManager.default
+        let defaultDir = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Certify", isDirectory: true)
+        let dataDir = ProcessInfo.processInfo.environment["CERTIFY_TEST_DIR"].map { URL(fileURLWithPath: $0) } ?? defaultDir
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         let port = Self.findFreePort()
@@ -39,6 +41,8 @@ final class ServerManager: ObservableObject {
         process.executableURL = nodeBinary
         process.arguments = [serverScript.path]
         var environment = ProcessInfo.processInfo.environment
+        environment["CERTIFY_SESSION"] = token
+        if dataDir != defaultDir { environment["CERTIFY_NO_SCHEDULER"] = "1" }
         environment["PORT"] = String(port)
         environment["CERTIFY_DATA_DIR"] = dataDir.path
         process.environment = environment
@@ -57,11 +61,9 @@ final class ServerManager: ObservableObject {
         Task { await waitUntilReady(port: port) }
     }
 
-    nonisolated func stop() {
-        Task { @MainActor in
-            process?.terminate()
-            process = nil
-        }
+    func stop() {
+        process?.terminate()
+        process = nil
     }
 
     private func waitUntilReady(port: UInt16) async {

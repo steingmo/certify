@@ -218,7 +218,7 @@
       <div class="row">
         <div>
           <h3>Environment</h3>
-          <p>Use Staging to test &mdash; it issues untrusted certificates without rate limits.</p>
+          <p>Staging issues untrusted test certificates in a separate .staging folder.</p>
         </div>
         <div class="segment" id="envSeg">
           <button type="button" data-env="staging" class="active">Staging</button>
@@ -497,7 +497,7 @@ async function runAutoIssue(jobId) {
   try {
     const result = await pollJob(jobId, (log) => { $('#autoLog').innerHTML = log.map((l) => `<div>${esc(l)}</div>`).join(''); });
     state.orderId = result.id;
-    state.certificateId = result.certificateId;
+    state.certificateId = result.autoRenew ? result.certificateId : null;
     renderIssued(result);
   } catch (e) {
     showErr('#errAuto', e.message);
@@ -661,8 +661,8 @@ async function loadCerts() {
   const { scheduler, certificates } = await api('/api/certificates');
   $('#schedNote').innerHTML = scheduler.error ? `<span class="bad">${esc(scheduler.error)}</span>`
     : certificates.length
-      ? 'Certify checks every day at 03:17 and when you log in — even when the app is closed — and renews certificates with less than a third of their lifetime left.'
-      : 'Request a certificate through a DNS provider with “Renew automatically” on, and it appears here.';
+      ? 'Automatic renewals run at 03:17 and at login for enabled certificates.'
+      : 'Issued certificates appear here.';
   $('#certList').innerHTML = certificates.length ? certificates.map((c) => {
     const days = c.notAfter ? Math.floor((new Date(c.notAfter) - Date.now()) / 864e5) : null;
     const expiry = c.notAfter ? `Expires ${new Date(c.notAfter).toLocaleDateString()} (${days} days)` : 'Certificate files not found';
@@ -671,12 +671,12 @@ async function loadCerts() {
     return `<div class="row">
       <div>
         <h3>${esc(c.domains.join(', '))}</h3>
-        <p>${esc(expiry)} · ${esc(c.provider)} · ${c.env === 'production' ? 'Production' : 'Staging'}${c.pfx ? ' · PFX' : ''}</p>
+        <p>${esc(expiry)} · ${esc(c.provider)} · ${esc(c.env)} · ${c.autoRenew ? 'Automatic' : 'Manual'}${c.pfx ? ' · PFX' : ''}</p>
         <p>${last}</p>
         <p class="log" id="log-${esc(c.id)}"></p>
       </div>
       <div class="rowbtns">
-        <button class="btn" data-renew="${esc(c.id)}"><span class="spinner"></span> Renew now</button>
+        <button class="btn" data-renew="${esc(c.id)}" ${!c.providerId || c.revoked ? 'disabled' : ''}><span class="spinner"></span> Renew now</button>
         <button class="linkbtn" data-remove-cert="${esc(c.id)}">Remove</button>
       </div>
     </div>`;
@@ -694,7 +694,7 @@ document.addEventListener('click', async (e) => {
       await pollJob(jobId, (log) => { $('#log-' + renew.dataset.renew).textContent = log.at(-1) || ''; })
         .catch(() => { /* the error is saved as lastError and shown after reload */ });
       await loadCerts();
-    } else if (removeCert && confirm('Stop renewing this certificate? Its files stay on disk.')) {
+    } else if (removeCert && confirm('Remove this certificate from the library? Its files stay on disk.')) {
       await api('/api/certificates/' + removeCert.dataset.removeCert, { method: 'DELETE' });
       await loadCerts();
     } else if (delProvider && confirm('Remove this DNS provider? Its API credentials are deleted from the Keychain.')) {

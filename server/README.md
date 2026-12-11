@@ -5,12 +5,18 @@ certificates from Let's Encrypt using **manual DNS-01 validation**, saves the
 result as certbot-style PEM files, and can export a **password-protected .pfx**.
 
 ## Requirements
-- Node.js 18+ (`brew install node` on macOS)
+- Node.js 22+ (`brew install node` on macOS)
+
+The standalone page retains the original request workflow. Use the native app
+for deployment, tools, monitoring, alerts and provider tests. For providers
+that use libdns, run `../assets/build-dns.sh` first. Use
+`CERTIFY_NO_SCHEDULER=1` during development to avoid touching the desktop
+LaunchAgent.
 
 ## Run
 ```bash
 npm install
-npm start
+CERTIFY_NO_SCHEDULER=1 npm start
 ```
 Then open http://127.0.0.1:8443
 
@@ -31,6 +37,6 @@ Then open http://127.0.0.1:8443
   AES-256 import problem).
 - The certificate key is RSA 2048.
 - ACME account keys are stored per-environment in `./data/` and reused.
-- Staging issues untrusted test certificates with no rate limits — always
+- Staging issues untrusted test certificates under `.staging/` — always
   test there first. Production certs count against Let's Encrypt rate limits.
 - The app binds to 127.0.0.1 only.

@@ -7,3 +7,4 @@ assets/AppIcon.iconset/
 server/node_modules/
 server/data/
 .claude/
+server/certify-dns

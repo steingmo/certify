@@ -27,8 +27,17 @@ const app = express();
 // Only answer requests addressed to loopback: a DNS-rebinding page could
 // otherwise reach this API (and the stored DNS credentials) from a browser.
 app.use((req, res, next) => (/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '') ? next() : res.status(403).end()));
+const token = process.env.CERTIFY_SESSION;
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  if (token && req.headers.authorization !== 'Bearer ' + token) return res.sendStatus(403);
+  if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) return res.sendStatus(403);
+  next();
+});
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+app.use((err, req, res, next) => res.status(400).json({ error: 'Invalid input.' }));
+if (token) app.get('/', (req, res) => res.send('Certify'));
+else app.use(express.static(path.join(__dirname, 'public')));
 
 // In-memory store of pending orders (this is a local single-user tool)
 const orders = new Map();
@@ -54,7 +63,10 @@ function parseRequest({ domains, email, environment, saveFolder } = {}) {
   if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error('Enter a valid contact email.');
   const env = environment === 'production' ? 'production' : 'staging';
   const folder = saveFolder && saveFolder.trim() ? path.resolve(saveFolder.trim()) : path.join(process.cwd(), 'certs');
-  return { list, email, env, folder };
+  const dest = env === 'staging' ? path.join(folder, '.staging') : folder;
+  const existing = auto.listCertificates().find(c => auto.directory(c) === path.join(dest, sanitizeFolderName(list[0])));
+  if (existing && (existing.env !== env || existing.domains[0] !== list[0])) throw new Error('Another certificate uses this folder. Choose a separate folder.');
+  return { list, email, env, folder: dest };
 }
 
 app.post('/api/order', async (req, res) => {
@@ -120,12 +132,12 @@ app.get('/api/check-dns', async (req, res) => {
 
   const results = [];
   for (const rec of entry.records) {
-    let found = false;
+    let found = rec.status === 'valid';
     let seen = [];
     try {
       const txt = await resolver.resolveTxt(rec.name);
       seen = txt.map((chunks) => chunks.join(''));
-      found = seen.includes(rec.value);
+      found ||= seen.includes(rec.value);
     } catch (e) {
       /* NXDOMAIN / no data -> not found yet */
     }
@@ -158,7 +170,11 @@ app.post('/api/issue', async (req, res) => {
     const finalized = await client.finalizeOrder(order, csr);
     const issued = auto.writeCertFiles(folder, list, certKey, await client.getCertificate(finalized));
     entry.issued = issued;
-    res.json(issuedResponse(issued));
+    const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, folder, isolated: true });
+    entry.certificateId = cert.id;
+    if (token) orders.delete(String(req.body.id));
+    auto.record(cert.id, 'Issued manually');
+    res.json({ ...issuedResponse(issued), certificateId: entry.certificateId });
   } catch (err) {
     res.status(500).json({ error: friendlyError(err) });
   }
@@ -180,7 +196,7 @@ app.post('/api/export-pfx', async (req, res) => {
     if (req.body.remember && entry.certificateId) auto.rememberPfxPassword(entry.certificateId, password);
 
     const fileName = `${sanitizeFolderName(entry.list[0])}.pfx`;
-    fs.writeFileSync(path.join(outDir, fileName), buf, { mode: 0o600 });
+    require('./files').atomic(path.join(outDir, fileName), buf);
 
     res.setHeader('Content-Type', 'application/x-pkcs12');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
@@ -216,7 +232,8 @@ function startJob(work) {
   jobs.set(id, job);
   work((line) => job.log.push(line))
     .then((result) => Object.assign(job, { status: 'done', result }))
-    .catch((err) => Object.assign(job, { status: 'error', error: friendlyError(err) }));
+    .catch((err) => Object.assign(job, { status: 'error', error: friendlyError(err) }))
+    .finally(() => setTimeout(() => jobs.delete(id), 3600000).unref());
   return id;
 }
 
@@ -253,14 +270,13 @@ app.post('/api/auto-issue', (req, res) => {
 
   const jobId = startJob(async (log) => {
     const issued = await auto.issueWithProvider({ domains: list, email, env, folder, providerId }, log);
-    const cert = req.body.autoRenew
-      ? auto.addCertificate({ domains: list, email, env, folder, providerId, lastRun: new Date().toISOString(), lastError: null })
-      : null;
-    if (cert) log('Automatic renewal is on.');
+    const cert = auto.addCertificate({ domains: list, email, env, folder, isolated: true, providerId, autoRenew: !!req.body.autoRenew, lastRun: new Date().toISOString(), lastError: null });
+    auto.record(cert.id, 'Issued');
+    if (cert.autoRenew) log('Automatic renewal is on.');
     // Register like a manual order so Step 3 downloads / PFX export work unchanged.
     const id = String(orderSeq++);
-    orders.set(id, { list, env, folder, email, issued, certificateId: cert && cert.id });
-    return { id, certificateId: cert && cert.id, ...issuedResponse(issued) };
+    if (!token) orders.set(id, { list, env, folder, email, issued, certificateId: cert.id });
+    return { id, certificateId: cert.id, autoRenew: cert.autoRenew, ...issuedResponse(issued) };
   });
   res.json({ jobId });
 });
@@ -272,8 +288,8 @@ app.get('/api/certificates', (req, res) => {
   res.json({
     scheduler: auto.getSchedulerStatus(),
     certificates: auto.listCertificates().map((c) => ({
-      ...c,
-      provider: (providers.find((p) => p.id === c.providerId) || {}).name || 'missing provider',
+      ...c, outDir: auto.directory(c), due: auto.isDue(auto.certificateInfo(c)),
+      provider: (providers.find((p) => p.id === c.providerId) || {}).name || (c.providerId ? 'Missing provider' : 'Manual'),
       ...auto.certificateInfo(c),
     })),
   });
@@ -298,17 +314,17 @@ app.delete('/api/certificates/:id', (req, res) => {
 
 /* --------------------------------------------------------------- start */
 
-if (process.argv.includes('--renew')) {
+if (token) require('./native')(app, auto, startJob);
+app.use((err, req, res, next) => res.status(400).json({ error: friendlyError(err) }));
+
+if (require.main !== module) {
+  module.exports = { app, parseRequest };
+} else if (process.argv.includes('--renew')) {
   // Run by the launchd agent: renew what's due, notify, exit.
   const log = (line) => console.log(`${new Date().toISOString()} ${line}`);
   auto.renewDue(log).then((results) => {
-    for (const r of results) {
-      const name = r.cert.domains[0];
-      auto.notify(r.ok ? `Renewed ${name} — valid until ${new Date(r.notAfter).toLocaleDateString()}.` : `Renewal failed for ${name}: ${r.error}`);
-      log(r.ok ? `Renewed ${name}` : `FAILED ${name}: ${r.error}`);
-    }
-    if (!results.length) log('Nothing due.');
-    process.exit(0);
+    log('Renewals attempted: ' + results.length);
+    process.exit(results.some(r => !r.ok) ? 1 : 0);
   });
 } else {
   const PORT = process.env.PORT || 8443;

@@ -9,31 +9,22 @@ cask `certify`); auto-updates via Sparkle.
 
 ## Architecture
 
-**Thin native shell around a local Node.js server.** The SwiftUI app
-spawns the bundled Node runtime running `server/server.js` on a free
-localhost port and shows its web UI in a WKWebView. All ACME logic lives
-in JavaScript; Swift only manages the process, window, downloads, and
-updates.
+**SwiftUI desktop client with a local Node.js backend.** Swift sources
+in `Sources/Certify/` use Swift Package Manager.
 
-Swift Package (no Xcode project). Swift sources in `Sources/Certify/`:
-
-- `CertifyApp.swift` — `@main`, loading/error states, AppDelegate that
-  terminates the server on quit; app quits when the last window closes.
-- `ServerManager.swift` — launches `Resources/node` with
-  `server/server.js` as a child process. Asks the kernel for a free
-  loopback port (bind to port 0) and passes it as `PORT`; sets
-  `CERTIFY_DATA_DIR` to `~/Library/Application Support/Certify` —
-  **persistent state never goes inside the signed app bundle**. Polls
-  `http://127.0.0.1:<port>/` until it returns 200 (up to ~30 s).
-- `WebView.swift` — WKWebView wrapper. `WKDownloadDelegate` routes
-  downloads (the PFX export) to a native `NSSavePanel`; JS alert/confirm
-  become `NSAlert`s (WKWebView shows nothing for them by default).
+- `CertifyApp.swift` — sidebar, dashboard, menu bar and application lifecycle.
+  Closing the window keeps the menu bar available. Quit stops the server.
+- `ServerManager.swift` — launches bundled Node on a free loopback port,
+  passes a fresh per-launch `CERTIFY_SESSION` and sets `CERTIFY_DATA_DIR` to
+  `~/Library/Application Support/Certify`. For UI tests `CERTIFY_TEST_DIR`
+  changes the data directory and disables scheduling. Keychain remains shared.
+- `Library.swift` — API calls, job polling and dashboard state.
+- `Requests.swift`, `CertificateView.swift` and `Tools.swift` — native forms.
 - `Updater.swift` — Sparkle `SPUStandardUpdaterController` + "Check for
   Updates…" menu item; automatic background checks start with the app.
 
 `server/` — the actual application (Node/Express + `acme-client` +
-`node-forge`, UI is a single hand-written `public/index.html`, no
-frontend build step). Endpoints mirror the user flow:
+`node-forge`, standalone browser UI in `public/index.html`). Endpoints mirror the user flow:
 `POST /api/order` (create ACME order, return `_acme-challenge` TXT
 records) → `GET /api/check-dns` (resolve via 1.1.1.1/8.8.8.8 to bypass
 local caches) → `POST /api/issue` (complete challenges, finalize, write
@@ -42,7 +33,7 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
 
 - Pending manual orders live in an in-memory `Map` — single-user local
   tool, state is lost on restart by design. Only automation state
-  (providers, auto-renew certificates) is persisted.
+  and the certificate library, including manual issues and imports, are persisted.
 - ACME account keys are per-environment (`account-staging.pem` /
   `account-production.pem`) in the data dir, created once and reused.
 - Certificate keys are RSA 2048 and the PFX uses **3DES/SHA1
@@ -53,6 +44,13 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   DNS credentials).
 - Runs standalone without the app: `cd server && npm install && npm
   start` → http://127.0.0.1:8443 (data dir defaults to `server/data/`).
+  Use `CERTIFY_NO_SCHEDULER=1` to avoid changing the desktop LaunchAgent.
+- `native.js` registers desktop-only endpoints. `files.js` handles backups
+  and conversions. `delivery.js` handles deployments, TLS checks and alerts.
+- `extra-dns.js` provides eight additional DNS adapters. Five call the Go
+  helper in `dns-helper/` with a single JSON request on stdin.
+- Production files use the domain folder. New staging writes use a separate
+  `.staging` parent, including on first renewal of legacy staging entries.
 
 **Automation** (`server/automation.js`, `server/dns-providers.js`):
 
@@ -77,7 +75,7 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   server start and when certificates change) installs
   `~/Library/LaunchAgents/com.steingrimosa.certify.renew.plist` — daily
   03:17 + RunAtLoad, pointing at `process.execPath` and this `server.js` —
-  only while an auto-renew certificate exists, and leaves an unchanged,
+  while renewal, monitoring or warnings are enabled, and leaves an unchanged,
   loaded agent alone so an in-flight renewal isn't killed.
 - `node server/test-providers.js` checks provider request shapes against a
   mocked fetch. No provider can be tested live without real credentials —
@@ -93,6 +91,10 @@ that V8 needs under the hardened runtime; applied when release.sh signs
 the bundled `node` binary.
 
 ## Building
+
+Go 1.27.5 or a compatible automatic toolchain is needed to build
+`server/certify-dns`. Both build scripts compile and sign the helper.
+`./build.sh --universal` also creates an ad-hoc ZIP before copying to iCloud.
 
 - Dev: `./build.sh` — release build for the current arch, assembles
   `build/Certify.app` by hand (binary + Info.plist + icon + node +
@@ -133,7 +135,8 @@ shipped apps only trust updates signed by the key matching
 
 ## Testing
 
-No XCTest target; the only JS check is `node server/test-providers.js`. Practical verification:
+Run `(cd server && npm test)` and `(cd dns-helper && go test ./...)`.
+The suites use local fixtures and mocks. Practical verification:
 
 - Server logic: run it standalone (`cd server && npm start`) and
   exercise the API/UI at http://127.0.0.1:8443. Always use the
@@ -151,5 +154,5 @@ No XCTest target; the only JS check is `node server/test-providers.js`. Practica
   does the heavy lifting — don't hand-roll protocol steps.
 - Error messages surfaced to the UI go through `friendlyError()` in
   server.js, which trims ACME problem-document noise to the detail text.
-- UI is dark and compact, styled entirely with CSS variables at the top
-  of `server/public/index.html`.
+- Desktop UI uses SwiftUI and system appearance. CSS in
+  `server/public/index.html` affects only the standalone browser interface.

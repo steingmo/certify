@@ -8,6 +8,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { atomic, replaceSet } = require('./files');
 const os = require('os');
 const crypto = require('crypto');
 const dns = require('dns');
@@ -30,7 +31,11 @@ async function getAccountKey(env) {
   const keyPath = path.join(DATA_DIR, `account-${env}.pem`);
   if (fs.existsSync(keyPath)) return fs.readFileSync(keyPath);
   const key = await acme.crypto.createPrivateRsaKey(2048);
-  fs.writeFileSync(keyPath, key, { mode: 0o600 });
+  try { fs.writeFileSync(keyPath, key, { mode: 0o600, flag: 'wx' }); }
+  catch (err) {
+    if (err.code === 'EEXIST') return fs.readFileSync(keyPath);
+    throw err;
+  }
   return key;
 }
 
@@ -48,17 +53,16 @@ function friendlyError(err) {
 function writeCertFiles(folder, domains, certKey, certChainPem) {
   const chainParts = acme.crypto.splitPemChain(certChainPem);
   const outDir = path.join(folder, sanitizeFolderName(domains[0]));
-  fs.mkdirSync(outDir, { recursive: true });
+  const leaf = new crypto.X509Certificate(chainParts[0]);
+  if (!leaf.checkPrivateKey(crypto.createPrivateKey(certKey))) throw new Error('Certificate and key do not match.');
   const files = {
     'privkey.pem': certKey.toString(),
     'cert.pem': chainParts[0].trim() + '\n',
     'chain.pem': chainParts.slice(1).join('\n').trim() + '\n',
     'fullchain.pem': certChainPem.trim() + '\n',
   };
-  for (const [name, content] of Object.entries(files)) {
-    fs.writeFileSync(path.join(outDir, name), content, { mode: name === 'privkey.pem' ? 0o600 : 0o644 });
-  }
   const info = acme.crypto.readCertificateInfo(chainParts[0]);
+  replaceSet(outDir, files, sanitizeFolderName(domains[0]) + '.pfx');
   return {
     outDir,
     files: Object.keys(files),
@@ -112,17 +116,17 @@ function keychainDelete(account) {
 /* ------------------------------------------------------------ stores */
 
 function readJson(name) {
-  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, name), 'utf8')); } catch { return []; }
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, name), 'utf8')); } catch (err) { if (err.code === 'ENOENT') return []; throw err; }
 }
 function writeJson(name, value) {
-  fs.writeFileSync(path.join(DATA_DIR, name), JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+  atomic(path.join(DATA_DIR, name), JSON.stringify(value, null, 2) + '\n');
 }
 
 const listProviders = () => readJson('providers.json');
 const listCertificates = () => readJson('certificates.json');
 
 function addProvider({ type, name, values }) {
-  const def = dnsProviders[type];
+  const def = Object.hasOwn(dnsProviders, type) && dnsProviders[type];
   if (!def) throw new Error('Unknown DNS provider.');
   const config = {};
   const secrets = {};
@@ -144,11 +148,25 @@ function removeProvider(id) {
   keychainDelete(id);
 }
 
+function directory(cert) {
+  return path.join(cert.folder, sanitizeFolderName(cert.domains[0]));
+}
+
 function addCertificate(fields) {
-  const entry = { id: crypto.randomUUID(), autoRenew: true, ...fields };
-  writeJson('certificates.json', [...listCertificates(), entry]);
+  const list = listCertificates();
+  const prior = list.find(c => directory(c) === directory(fields) && c.env === fields.env);
+  const entry = { id: prior?.id || crypto.randomUUID(), history: prior?.history || [], autoRenew: false, ...fields };
+  writeJson('certificates.json', [...list.filter(c => c !== prior), entry]);
   syncScheduler();
   return entry;
+}
+
+function record(id, action, error = null, extra = {}) {
+  const cert = listCertificates().find(c => c.id === id);
+  if (!cert) return;
+  const at = new Date().toISOString();
+  const history = [{ at, action, error }, ...(cert.history || [])].slice(0, 100);
+  updateCertificate(id, { history, ...extra });
 }
 
 function updateCertificate(id, patch) {
@@ -157,6 +175,7 @@ function updateCertificate(id, patch) {
 
 function removeCertificate(id) {
   writeJson('certificates.json', listCertificates().filter((c) => c.id !== id));
+  keychainDelete('dsm-' + id);
   keychainDelete(`pfx-${id}`);
   syncScheduler();
 }
@@ -218,7 +237,7 @@ async function issueWithProvider({ domains, email, env, folder, providerId }, lo
   const account = listProviders().find((p) => p.id === providerId);
   if (!account) throw new Error('The DNS provider for this certificate no longer exists.');
   const provider = dnsProviders[account.type];
-  const secrets = keychainGet(account.id);
+  const secrets = module.exports.keychainGet(account.id);
   if (!secrets) throw new Error(`The API credentials for "${account.name}" are missing from the Keychain.`);
   const cfg = { ...account.config, ...secrets };
 
@@ -248,8 +267,12 @@ async function issueWithProvider({ domains, email, env, folder, providerId }, lo
       const entry = created.get(value);
       if (!entry) return;
       const fqdn = `_acme-challenge.${authz.identifier.value}`;
-      await serial(() => provider.cleanup(cfg, fqdn, value, entry.zone, entry.handle));
-      log(`Removed TXT record ${fqdn}.`);
+      try {
+        await serial(() => provider.cleanup(cfg, fqdn, value, entry.zone, entry.handle));
+        log(`Removed TXT record ${fqdn}.`);
+      } catch {
+        log(`Cleanup failed at ${fqdn}. Remove TXT value ${value} manually.`);
+      }
     },
   });
 
@@ -260,32 +283,98 @@ async function issueWithProvider({ domains, email, env, folder, providerId }, lo
 
 /* ----------------------------------------------------------- renewal */
 
-async function renewCertificate(cert, log = () => {}) {
+function pfxPassword(cert) {
+  const password = module.exports.keychainGet('pfx-' + cert.id);
+  if (!password) throw new Error('PFX password unavailable in Keychain. Export a PFX again and remember its password.');
+  return password;
+}
+
+function exportPfx(cert, password, remember) {
+  if (!password) throw new Error('Enter a password.');
+  const dir = directory(cert);
+  const read = name => fs.readFileSync(path.join(dir, name), 'utf8');
+  const key = read('privkey.pem');
+  const chain = read('fullchain.pem');
+  if (!new crypto.X509Certificate(chain).checkPrivateKey(crypto.createPrivateKey(key))) throw new Error('The key does not match.');
+  const file = path.join(dir, sanitizeFolderName(cert.domains[0]) + '.pfx');
+  atomic(file, buildPfx(key, chain, password, cert.domains[0]));
+  if (remember) rememberPfxPassword(cert.id, password);
+  return file;
+}
+
+const delivery = require('./delivery');
+async function deliver(cert) {
   try {
-    const result = await issueWithProvider(cert, log);
-    if (cert.pfx) {
-      const password = keychainGet(`pfx-${cert.id}`);
-      if (password) {
-        const name = `${sanitizeFolderName(cert.domains[0])}.pfx`;
-        fs.writeFileSync(path.join(result.outDir, name), buildPfx(result.certKey, result.certChainPem, password, cert.domains[0]), { mode: 0o600 });
-        log(`Wrote ${name}.`);
-      }
-    }
-    updateCertificate(cert.id, { lastRun: new Date().toISOString(), lastError: null });
-    return { cert, ok: true, notAfter: result.notAfter };
+    await delivery.deploy(cert, module.exports);
+    record(cert.id, 'Deployment', null, { deploymentError: null });
   } catch (err) {
-    updateCertificate(cert.id, { lastRun: new Date().toISOString(), lastError: friendlyError(err) });
-    return { cert, ok: false, error: friendlyError(err) };
+    record(cert.id, 'Deployment', friendlyError(err), { deploymentError: friendlyError(err) });
+    throw err;
   }
 }
 
-/** Renews every auto-renew certificate that is due; one at a time. */
+async function checkRemote(cert) {
+  const at = new Date().toISOString();
+  try {
+    const leaf = new crypto.X509Certificate(fs.readFileSync(path.join(directory(cert), 'cert.pem')));
+    const result = await delivery.monitor(cert.monitor, leaf.fingerprint256);
+    updateCertificate(cert.id, { checkedAt: at, monitorError: null });
+    return result;
+  } catch (err) {
+    updateCertificate(cert.id, { checkedAt: at, monitorError: friendlyError(err) });
+    throw err;
+  }
+}
+
+async function renewCertificate(cert, log = () => {}) {
+  let result;
+  try {
+    if (cert.revoked || cert.env === 'imported' || !cert.providerId) throw new Error('Select a DNS provider for an active certificate.');
+    const password = cert.pfx && pfxPassword(cert);
+    // Older staging entries point at the production directory. Only read
+    // there until the first successful renewal into the isolated folder.
+    const folder = cert.env === 'staging' && !cert.isolated ? path.join(cert.folder, '.staging') : cert.folder;
+    result = await module.exports.issueWithProvider({ ...cert, folder }, log);
+    cert = { ...cert, folder, isolated: true };
+    record(cert.id, 'Renewal', null, { folder, isolated: true, lastRun: new Date().toISOString(), lastError: null });
+    if (password) {
+      exportPfx(cert, password, false);
+      record(cert.id, 'PFX export', null, { exportError: null });
+    }
+  } catch (err) {
+    const error = friendlyError(err);
+    record(cert.id, result ? 'PFX export' : 'Renewal', error, result ? { exportError: error } : { lastRun: new Date().toISOString(), lastError: error });
+    return { cert, ok: false, error: result ? 'Renewed, but PFX export failed: ' + error : error };
+  }
+  if (cert.delivery?.kind) {
+    try { await deliver(cert); }
+    catch (err) { return { cert, ok: false, error: 'Renewed, but deployment failed: ' + friendlyError(err) }; }
+  }
+  return { cert, ok: true, notAfter: result.notAfter };
+}
+
 async function renewDue(log = () => {}) {
   const results = [];
-  for (const cert of listCertificates().filter((c) => c.autoRenew)) {
-    if (!isDue(certificateInfo(cert))) continue;
-    log(`Renewing ${cert.domains.join(', ')}`);
-    results.push(await renewCertificate(cert, log));
+  for (const cert of listCertificates()) {
+    if (cert.revoked) continue;
+    const info = certificateInfo(cert);
+    const messages = [];
+    if (cert.autoRenew && isDue(info)) {
+      const result = await renewCertificate(cert, log);
+      results.push(result);
+      messages.push(result.ok ? 'Renewed until ' + new Date(result.notAfter).toLocaleDateString() : result.error);
+    } else if (cert.warnDays && (!info || Date.parse(info.notAfter) - Date.now() <= cert.warnDays * 86400000)) {
+      messages.push(info ? 'Expires ' + new Date(info.notAfter).toLocaleDateString() : 'Certificate files are missing.');
+    }
+    if (cert.monitor) {
+      try { await checkRemote(cert); } catch (err) { messages.push('TLS check: ' + friendlyError(err)); }
+    }
+    for (const message of messages) {
+      const text = cert.domains[0] + ' — ' + message;
+      log(text);
+      try { await delivery.alert(module.exports, text); }
+      catch (err) { record(cert.id, 'Notification', friendlyError(err)); log(friendlyError(err)); }
+    }
   }
   return results;
 }
@@ -337,7 +426,8 @@ function agentPlist() {
  */
 function syncScheduler() {
   const domain = `gui/${process.getuid()}`;
-  const wanted = listCertificates().some((c) => c.autoRenew);
+  if (process.env.CERTIFY_NO_SCHEDULER) return schedulerStatus;
+  const wanted = listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays));
   const loaded = () => {
     try { execFileSync('/bin/launchctl', ['print', `${domain}/${AGENT_LABEL}`], { stdio: 'ignore' }); return true; } catch { return false; }
   };
@@ -365,7 +455,7 @@ function syncScheduler() {
 }
 
 module.exports = {
-  DATA_DIR,
+  DATA_DIR, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
   getAccountKey,
   friendlyError,
@@ -382,7 +472,7 @@ module.exports = {
   certificateInfo,
   issueWithProvider,
   renewCertificate,
-  renewDue,
+  renewDue, deliver, checkRemote, exportPfx,
   notify,
   syncScheduler,
   getSchedulerStatus: () => schedulerStatus,

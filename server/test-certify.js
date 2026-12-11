@@ -1,0 +1,270 @@
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'certify-test-'));
+process.env.CERTIFY_DATA_DIR = root;
+process.env.CERTIFY_NO_SCHEDULER = '1';
+process.env.CERTIFY_SESSION = crypto.randomUUID();
+const auto = require('./automation');
+const { utility } = require('./files');
+const delivery = require('./delivery');
+const { app, parseRequest } = require('./server');
+const domains = ['example.org', '*.example.org'];
+const file = path.join(root, 'test.crt');
+const keyFile = path.join(root, 'test.key');
+const config = path.join(root, 'test.cnf');
+fs.writeFileSync(config, '[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:example.org,DNS:*.example.org\n');
+execFileSync('/usr/bin/openssl', ['req', '-newkey', 'rsa:2048', '-nodes', '-x509', '-config', config, '-subj', '/CN=example.org', '-days', '90', '-keyout', keyFile, '-out', file], { stdio: 'ignore' });
+const key = fs.readFileSync(keyFile);
+const pem = fs.readFileSync(file, 'utf8');
+const cert = { domains, folder: root, env: 'production' };
+const dir = auto.directory(cert);
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+test('staging and production use separate paths and reject malformed domains', () => {
+  const input = { domains: domains.join('\n'), saveFolder: root, email: 'admin@example.org' };
+  assert.equal(parseRequest(input).folder, path.join(root, '.staging'));
+  assert.equal(parseRequest({ ...input, environment: 'production' }).folder, root);
+  assert.throws(() => parseRequest({ ...input, domains: '../bad' }));
+});
+
+test('backups, file permissions, PFX rotation and key match', () => {
+  auto.writeCertFiles(root, domains, key, pem);
+  const pfx = auto.exportPfx(cert, 'test', false);
+  auto.writeCertFiles(root, domains, key, pem);
+  assert(!fs.existsSync(pfx));
+  const backups = path.join(dir, '.backups');
+  assert(fs.existsSync(path.join(backups, fs.readdirSync(backups)[0], 'example.org.pfx')));
+  assert.equal(fs.statSync(path.join(dir, 'privkey.pem')).mode & 0o777, 0o600);
+  const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  assert.throws(() => auto.writeCertFiles(root, domains, other, pem), /do not match/);
+  assert.equal(fs.readFileSync(path.join(dir, 'privkey.pem'), 'utf8'), key.toString());
+});
+
+test('inspect, export, reimport, verify and generate a CSR', async () => {
+  const inspect = options => utility({ action: 'inspect', ...options }, auto);
+  const original = await inspect({ file, keyFile });
+  assert.equal(original.keyMatch, 'Matches');
+  assert.match(original.trust, /Could not verify/);
+  for (const action of ['pfx', 'der', 'cer', 'pem']) {
+    const output = path.join(root, 'out.' + action);
+    await utility({ file, keyFile, action, output, exportPassword: 'test', includeKey: true }, auto);
+    const info = await inspect({ file: output, password: 'test' });
+    assert.equal(info.fingerprint, original.fingerprint);
+    if (['pfx', 'pem'].includes(action)) assert.equal(info.keyMatch, 'Matches');
+  }
+  await assert.rejects(inspect({ file: path.join(root, 'out.pfx'), password: 'wrong' }));
+  await utility({ file: path.join(root, 'out.pfx'), password: 'test', action: 'import' }, auto);
+  const imported = auto.listCertificates()[0];
+  assert.equal(imported.autoRenew, false);
+  assert.equal(auto.isDue(auto.certificateInfo(imported)), false);
+  const output = path.join(root, 'out.csr');
+  await utility({ action: 'csr', domains: domains.join(','), output }, auto);
+  execFileSync('/usr/bin/openssl', ['req', '-in', output, '-verify', '-noout'], { stdio: 'ignore' });
+  assert.equal((await inspect({ file, keyFile: output + '.key' })).keyMatch, 'Mismatch');
+});
+
+test('missing PFX password stops renewal before a new order', async t => {
+  const c = auto.addCertificate({ ...cert, providerId: 'test', pfx: true });
+  t.mock.method(auto, 'keychainGet', () => null);
+  const result = await auto.renewCertificate(c);
+  assert.match(result.error, /PFX password/);
+  assert.match(auto.listCertificates().find(v => v.id === c.id).history[0].error, /Keychain/);
+});
+
+test('deployment validates destinations, avoids staging and passes Windows secrets over stdin', async () => {
+  const calls = [];
+  const run = async (...args) => calls.push(args);
+  const deploy = (kind, target, env = 'production') => delivery.deploy({ ...cert, env, delivery: { kind, host: 'example.org', target } }, auto, run);
+  await assert.rejects(deploy('nginx', '/tmp', 'staging'));
+  await assert.rejects(deploy('nginx', '/tmp;bad'));
+  await deploy('nginx', '/etc/certs');
+  assert.equal(calls.length, 2);
+  assert.match(calls[0][2], /chmod 600/);
+  assert.match(calls[1][1].at(-1), /nginx -t/);
+  await deploy('iis', 'www.example.org');
+  const [, args, data] = calls.at(-1);
+  const parsed = JSON.parse(data);
+  assert(parsed.pfx && parsed.password && !args.join(' ').includes(parsed.password));
+  await deploy('rds', 'RDGateway');
+  await deploy('script', '/usr/bin/true');
+  assert.deepEqual(calls.at(-1)[1], [dir, 'example.org']);
+  await delivery.deploy({ ...cert, delivery: { kind: 'azure', host: 'myvault', target: 'example' } }, auto, run);
+  assert(!fs.existsSync(calls.at(-1)[1].at(-1)));
+});
+
+test('DNS mutations retain unrelated values and clean up exact records', async t => {
+  const calls = [];
+  t.mock.method(global, 'fetch', async (url, opts) => {
+    calls.push({ url, ...opts });
+    const result = url.includes('godaddy') ? [{ data: 'other', ttl: 600 }, { data: 'mine', ttl: 600 }] : { domain_record: { id: 42 } };
+    return { ok: true, text: async () => JSON.stringify(result) };
+  });
+  for (const name of ['godaddy', 'digitalocean', 'hetzner']) {
+    const provider = auto.dnsProviders[name];
+    const args = [{ token: 'token' }, '_acme-challenge.example.org', 'mine', 'example.org'];
+    const handle = await provider.present(...args);
+    await provider.cleanup(...args, handle);
+    if (name === 'godaddy') assert.deepEqual(JSON.parse(calls.at(-1).body), [{ data: 'other', ttl: 600 }]);
+    if (name === 'digitalocean') assert.match(calls.at(-1).url, /records\/42$/);
+    if (name === 'hetzner') assert.match(calls.at(-1).url, /remove_records$/);
+  }
+});
+
+test('only authenticated desktop requests can inspect files or change settings', async t => {
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const headers = { Authorization: 'Bearer ' + process.env.CERTIFY_SESSION, 'Content-Type': 'application/json' };
+  assert.equal((await fetch(base + 'certificates')).status, 403);
+  assert.equal((await fetch(base + 'providers', { headers: { ...headers, Origin: 'https://other.example' } })).status, 403);
+  const rows = await (await fetch(base + 'certificates', { headers })).json();
+  assert.equal(rows.certificates.length, 2);
+  const id = rows.certificates[0].id;
+  const post = (route, body) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal((await post('tools', { action: 'inspect', file })).status, 200);
+  assert.equal((await post('manage/' + id + '/save', { warnDays: -1 })).status, 400);
+  assert.equal((await post('manage/' + id + '/save', { warnDays: 14, monitor: 'example.org', kind: '', autoRenew: false })).status, 200);
+  assert.equal(auto.listCertificates()[0].warnDays, 14);
+});
+
+test('a legacy staging renewal migrates without touching production files', async t => {
+  const staging = auto.addCertificate({ ...cert, env: 'staging', autoRenew: true, providerId: 'fake' });
+  const before = fs.statSync(path.join(dir, 'cert.pem')).ino;
+  t.mock.method(auto, 'issueWithProvider', async entry => {
+    assert.equal(entry.folder, path.join(root, '.staging'));
+    return auto.writeCertFiles(entry.folder, entry.domains, key, pem);
+  });
+  assert.equal((await auto.renewCertificate(staging)).ok, true);
+  assert.equal(fs.statSync(path.join(dir, 'cert.pem')).ino, before);
+  const updated = auto.listCertificates().find(c => c.id === staging.id);
+  assert(updated.isolated);
+  assert.equal(auto.directory(updated), path.join(root, '.staging', 'example.org'));
+  assert.equal((await auto.renewCertificate(updated)).ok, true);
+});
+
+test('failed deployment can be retried without repeating issuance', async t => {
+  let issued = 0;
+  t.mock.method(auto, 'issueWithProvider', async () => {
+    issued++;
+    return { notAfter: new Date() };
+  });
+  const attempt = t.mock.method(delivery, 'deploy', async () => { throw new Error('offline'); });
+  const managed = auto.addCertificate({ ...cert, autoRenew: true, providerId: 'fake', delivery: { kind: 'script' } });
+  const result = await auto.renewCertificate(managed);
+  assert.equal(result.ok, false);
+  const current = () => auto.listCertificates().find(c => c.id === managed.id);
+  assert.equal(current().lastError, null);
+  assert.equal(current().deploymentError, 'offline');
+  attempt.mock.mockImplementation(async () => {});
+  await auto.deliver(managed);
+  assert.equal(current().deploymentError, null);
+  assert.equal(issued, 1);
+});
+
+test('scheduled expiry alerts and TLS mismatch produce distinct notifications', async t => {
+  const notices = [];
+  const monitored = auto.addCertificate({ ...cert, warnDays: 95, monitor: 'example.org' });
+  t.mock.method(delivery, 'alert', async (_, msg) => notices.push(msg));
+  t.mock.method(delivery, 'monitor', async (address, fingerprint) => {
+    assert.equal(address, 'example.org');
+    assert.equal(fingerprint, new crypto.X509Certificate(pem).fingerprint256);
+    throw new Error('Mismatch');
+  });
+  const results = await auto.renewDue();
+  assert.deepEqual(results, []);
+  assert(notices.some(v => v.includes('Expires')));
+  assert(notices.some(v => v.includes('Mismatch')));
+  assert.equal(auto.listCertificates().find(c => c.id === monitored.id).monitorError, 'Mismatch');
+});
+
+test('SMTP and webhooks deliver independently even if one webhook fails', async t => {
+  const calls = [];
+  const settings = { slack: 'https://slack.example', teams: 'https://teams.example', webhook: 'https://hook.example',
+    smtp: 'smtp.example:465', user: 'a@example.org', password: 'fake', to: 'b@example.org' };
+  t.mock.method(global, 'fetch', async (url, options) => {
+    calls.push(url);
+    assert.equal(JSON.parse(options.body).text, 'renewal');
+    return { ok: url !== settings.teams, status: 403 };
+  });
+  t.mock.method(require('nodemailer'), 'createTransport', options => {
+    assert.equal(options.secure, true);
+    return { sendMail: async msg => calls.push(msg.to) };
+  });
+  await assert.rejects(delivery.alert({ notify: () => {}, keychainGet: () => settings }, 'renewal'), /teams HTTP 403/);
+  assert.deepEqual(calls, [settings.slack, settings.teams, settings.webhook, settings.to]);
+});
+
+test('DSM replaces only the exact named certificate and logs out', async t => {
+  const calls = [];
+  t.mock.method(global, 'fetch', async (url, { body }) => {
+    const action = body.get('method') || new URL(url).searchParams.get('method');
+    calls.push(action);
+    if (action === 'import') {
+      assert.equal(body.get('id'), 'correct');
+      assert.equal(await body.get('key').text(), key.toString());
+    }
+    return { json: async () => ({ success: true, data: { sid: 'test', certificates: [{ desc: 'target', id: 'correct' }] } }) };
+  });
+  await delivery.deploy({ ...cert, delivery: { kind: 'synology', host: 'nas.example.org:5001', target: 'target' } },
+    { ...auto, keychainGet: () => ({ user: 'fake', password: 'fake' }) });
+  assert.deepEqual(calls, ['login', 'list', 'import', 'logout']);
+});
+
+test('manual issuance, staging test and revocation use separate ACME actions', async t => {
+  const acme = require('acme-client');
+  const calls = [];
+  class FakeACME {
+    constructor({ directoryUrl }) { assert.equal(directoryUrl, acme.directory.letsencrypt.staging); }
+    async createAccount() {}
+    async createOrder() { return {}; }
+    async getAuthorizations() { return [{ identifier: { value: 'example.org' }, challenges: [{ type: 'dns-01' }], status: 'pending' }]; }
+    async getChallengeKeyAuthorization() { return 'fake-token'; }
+    async completeChallenge() { calls.push('validated'); }
+    async waitForValidStatus() {}
+    async finalizeOrder() { return {}; }
+    async getCertificate() { return pem; }
+    async revokeCertificate(content) { assert.equal(new crypto.X509Certificate(content).subject, 'CN=example.org'); calls.push('revoked'); }
+  }
+  const client = acme.Client;
+  acme.Client = FakeACME;
+  t.after(() => { acme.Client = client; });
+  t.mock.method(acme.crypto, 'createCsr', async () => [key, 'fake-csr']);
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const request = async (route, body) => {
+    const response = await fetch('http://127.0.0.1:' + server.address().port + '/api/' + route, {
+      headers: { Authorization: 'Bearer ' + process.env.CERTIFY_SESSION, 'Content-Type': 'application/json' },
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    assert.equal(response.status, 200, result.error);
+    return result;
+  };
+  const order = await request('order', { domains: 'example.org', email: 'a@example.org', saveFolder: path.join(root, 'manual') });
+  assert.equal(order.records[0].name, '_acme-challenge.example.org');
+  const issued = await request('issue', { id: order.id });
+  const id = issued.certificateId;
+  const current = () => auto.listCertificates().find(c => c.id === id);
+  assert.equal(current().autoRenew, false);
+  auto.updateCertificate(id, { providerId: 'test' });
+  let temp;
+  t.mock.method(auto, 'issueWithProvider', async options => {
+    assert.equal(options.env, 'staging');
+    temp = options.folder;
+    assert.notEqual(temp, current().folder);
+    calls.push('tested');
+  });
+  const job = await request('manage/' + id + '/dry', {});
+  assert.equal((await request('jobs/' + job.jobId)).status, 'done');
+  assert(!fs.existsSync(temp));
+  await request('manage/' + id + '/revoke', {});
+  assert(current().revoked);
+  assert.deepEqual(calls, ['validated', 'tested', 'revoked']);
+});

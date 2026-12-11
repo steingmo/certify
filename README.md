@@ -26,64 +26,128 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
-## How it works
+## Using Certify 2.0
 
-1. **Details** — enter domains (one per line, `*.example.com` for wildcard),
-   contact email, Staging/Production, and the folder to save into.
-2. **DNS validation** — the app shows the `_acme-challenge` TXT records to add
-   at your DNS provider. **Check DNS** confirms they're visible (queried via
-   1.1.1.1 / 8.8.8.8 to bypass local caches), then **Verify & Issue**.
-3. **Issued** — PEM files are written to `<folder>/<domain>/`: `cert.pem`,
-   `chain.pem`, `fullchain.pem`, `privkey.pem` (same layout as certbot).
-   Enter a password and **Export PFX** to save a PKCS#12 bundle.
+The development build uses a native SwiftUI interface. Published releases
+and Homebrew may still carry an earlier version. Closing the window keeps
+the menu bar monitor running. Quit with ⌘Q. The login agent can still run
+scheduled tasks after you quit.
 
-### DNS providers and automatic renewal
+**Certificates** shows expiration, validation method and health. Search by
+domain, provider or environment. Click a row to see certificate details,
+history, automation, export and deployment. Press ⌘R to refresh.
 
-Add an account under **DNS providers** — **DNS Made Easy**, **Cloudflare**, or
-**Azure DNS** — and pick it under *DNS validation* in step 1. Certify then
-creates the TXT records through the provider's API, waits until every
-authoritative name server serves them, issues the certificate, and deletes
-the records again. API secrets are stored in your macOS Keychain.
+### Requesting or importing a certificate
 
-With **Renew automatically** on, the certificate appears under
-**Certificates**. A background job checks every day at 03:17 and at login —
-even when the app is closed — and renews certificates with less than a third
-of their lifetime left (30 days for Let's Encrypt's 90-day certificates). If
-you exported a PFX with *Create the PFX on every renewal* ticked, a fresh
-`.pfx` is written next to the PEM files too. You get a notification after
-each renewal; the log is in `~/Library/Application Support/Certify/renew.log`.
+1. Press ⌘N and enter one domain per line, including wildcards such as
+   `*.example.com`. Enter your contact email and choose a save folder.
+2. Start with **Staging**. For manual validation, publish each indicated
+   TXT value, check DNS, then verify. For automatic validation, first add
+   an account in **DNS providers** and select it in the request.
+3. Production writes `cert.pem`, `chain.pem`, `fullchain.pem` and
+   `privkey.pem` in `<folder>/<primary-domain>/`. Staging uses
+   `<folder>/.staging/<primary-domain>/`. Older staging entries switch
+   paths on their next successful renewal. The wildcard prefix is omitted
+   from directory names. Use distinct parent folders for separate orders
+   sharing a primary domain. A new request to the same destination resets
+   automation settings. Use **Renew now** to keep them.
+4. To track existing files, select **Certificate tools → Import to dashboard**.
+   Older manually issued certificates need this step. Imports copy the files
+   into Application Support. They support monitoring and manual deployment.
+   Request a new ACME certificate for automatic renewal.
 
-Notes:
+**Certificate tools** also inspects dropped files, checks a supplied private
+key, verifies chains against `/etc/ssl/cert.pem`, generates RSA CSRs with a
+sibling `.key`, checks a remote TLS server, and converts formats. DER and CER
+export the leaf. PEM exports the chain and optionally the unencrypted key.
+Windows PFX export requires an RSA key and uses 3DES for compatibility.
+Certificate details can remember a PFX password in Keychain for renewals.
 
-- The PFX uses 3DES/SHA1 for maximum compatibility (imports cleanly on
-  Windows Server 2012R2–2025 without the OpenSSL 3 AES-256 problem).
-- ACME account keys are stored per-environment in
-  `~/Library/Application Support/Certify` and reused.
-- Always test in Staging first — Production counts against Let's Encrypt
-  rate limits.
-- The bundled server binds to 127.0.0.1 only.
+### DNS accounts and renewal
 
-## Architecture
+DNS Made Easy, Cloudflare, Azure DNS, AWS Route 53, DigitalOcean, GoDaddy,
+Hetzner Cloud, Google Cloud DNS, Namecheap, OVHcloud and RFC 2136 appear
+in **DNS providers**. Provide the credentials requested for the selected
+account. Secrets go into macOS Keychain. Google Cloud uses a local service
+account JSON file whose path is stored in Keychain. The file must remain
+accessible. Namecheap rewrites the host list, so avoid concurrent DNS edits.
 
-The app is a thin native SwiftUI shell around a local Node.js/Express server:
+**Test** creates and removes a temporary TXT record at the supplied domain.
+**Test saved settings** runs real staging validation in a temporary directory
+without deploying or replacing the current certificate. Verify a staging
+order before production. Production issuance is subject to rate limits.
 
-- `Sources/Certify/` — SwiftUI wrapper: starts the bundled Node server on a
-  free localhost port, shows the UI in a WKWebView window, routes downloads
-  (PFX export) to a native save dialog, stops the server on quit.
-- `server/` — the Node.js server: ACME (acme-client), PEM/PFX handling
-  (node-forge), and the web UI. Also runs standalone: `npm install && npm start`.
-  `automation.js` holds provider issuance, renewal and the launchd schedule;
-  `dns-providers.js` the provider APIs (`node test-providers.js` checks them).
-- `assets/node` — universal Node.js runtime bundled into the app
-  (not committed; fetched by `assets/fetch-node.sh`).
+Under **Automation**, save a provider, email and renewal preference. The
+user LaunchAgent checks at login and daily at 03:17 when renewal, warnings
+or monitoring are enabled. Renewal starts in the last third of the lifetime.
+Check `~/Library/Application Support/Certify/renew.log` and the certificate's
+last 100 events. Prior files, including private keys and old PFX bundles,
+are retained in timestamped `.backups` subfolders. Protect the output folder
+and remove obsolete backups according to your retention needs.
 
-## Build from source
+**Revoke** contacts Let's Encrypt using the saved account key and stops
+automation. Removing a row only stops tracking and removes its associated
+stored passwords. Certificate files remain on disk.
+
+### Deployment
+
+Deployment is disabled by default. Select one destination per certificate
+and save it to enable delivery after renewal. Staging and revoked entries
+cannot deploy. **Deploy now** transfers the current key and certificate
+without a new order. Use it to retry a failed deployment.
+
+| Destination | Setup |
+| --- | --- |
+| SFTP | Preconfigure noninteractive SSH and trust the host key. Specify an existing writable remote directory. The server must support rename over existing files. |
+| Nginx or Apache | Same file transfer, then SSH configuration test and systemd reload via noninteractive sudo. Service names are nginx and apache2. Configure the server to read the uploaded PEMs first. |
+| IIS | Windows OpenSSH, PowerShell, WebAdministration, administrative permissions and a unique existing HTTPS hostname binding. |
+| Remote Desktop Services | Windows OpenSSH and the RemoteDesktop module on the broker. Select the role to update. |
+| Azure Key Vault | Install and authenticate Azure CLI for the same macOS user. Enter the vault and certificate names. |
+| Synology DSM | Trusted HTTPS endpoint, existing unique certificate description and a DSM account that can perform API password login and certificate import. Interactive MFA is unsupported. |
+| Custom executable | Select a trusted executable. It receives the output directory and primary domain as separate arguments. Exit zero for success. |
+
+External commands time out after two minutes. Remote operations can
+partially complete. Verify service configuration and keep a remote rollback
+copy before first deployment.
+
+### Monitoring and notifications
+
+Set a warning period per certificate (zero disables expiry alerts).
+An optional TLS hostname and port, such as `www.example.com:443`, checks
+trust, hostname and the exact leaf fingerprint at each scheduled run.
+This intentionally reports a mismatch if a CDN serves a different leaf.
+The menu bar reflects the last recorded checks.
+
+macOS notifications are local. Optional destinations are stored together
+in Keychain and replaced as a set. Webhooks receive JSON with a `text`
+field. Configure Slack, a Teams workflow accepting that payload, or another
+HTTPS endpoint. SMTP uses the sender address as the login name and requires
+TLS. Port 465 uses direct TLS and the default port 587 uses STARTTLS.
+Use the test button to check the saved destinations.
+
+## Architecture and build
+
+SwiftUI renders the app. A bundled Node.js 22 process handles ACME, file
+operations, notifications and deployment on loopback. Desktop requests use
+a random session token. The standalone browser UI has a smaller feature
+set. A Go helper handles Route 53, Google Cloud DNS, Namecheap, OVHcloud
+and RFC 2136. It reads one request on stdin and exits.
+
+Build on macOS with Xcode, Node/npm and Go 1.27.5 or compatible automatic
+toolchain selection. The build scripts fetch the Node runtime and install
+missing server dependencies. Go is only needed at build time.
 
 ```sh
-./build.sh          # dev build (current arch, ad-hoc signed) -> build/Certify.app
-./release.sh        # universal, Developer ID signed + notarized -> build/Certify.zip
+./build.sh                  # local ad-hoc build in build/Certify.app
+./build.sh --universal      # ad-hoc Apple silicon and Intel build
+(cd server && npm ci && npm test)
+(cd dns-helper && go test ./...)
 ```
 
-The scripts fetch the Node runtime and install server dependencies
-automatically on first run. `release.sh` needs a Developer ID Application
-certificate and a notarytool keychain profile (default name `keytype-notary`).
+Tests use generated certificates, mock integrations and a local signed DNS
+update server. They do not validate live provider credentials, public ACME
+issuance or remote infrastructure. Before distributing, test against your
+own staging zones and dedicated deployment targets.
+
+For distribution, `./release.sh` requires a Developer ID Application
+certificate, a notarytool profile and the existing Sparkle signing key.
