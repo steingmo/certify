@@ -19,6 +19,7 @@ struct CertifyApp: App {
             }
             .frame(minWidth: 920, minHeight: 680)
             .onAppear {
+                appDelegate.openWindow = openWindow
                 appDelegate.server = server
                 library.server = server
                 server.start()
@@ -63,6 +64,16 @@ struct CertifyApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var server: ServerManager?
+    var openWindow: OpenWindowAction?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // The menu bar keeps the app alive even after SwiftUI releases the window.
+        guard let openWindow else { return true }
+        openWindow(id: "main")
+        sender.activate(ignoringOtherApps: true)
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) { server?.stop() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
