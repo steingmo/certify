@@ -62,7 +62,11 @@ struct CertificateView: View {
         Form {
             Section("Certificate") {
                 Text(cert.domains.joined(separator: ", ")).textSelection(.enabled)
-                Text(data.string("env").capitalized + " · " + data.string("provider") + " · " + cert.status)
+                HStack {
+                    Text(cert.inventoryLabel).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(cert.status).bold().foregroundStyle(cert.color)
+                }
                 if !details.isEmpty { Text(details).font(.callout.monospaced()).textSelection(.enabled) }
                 ForEach(cert.issues.indices, id: \.self) { i in Text(cert.issues[i]).foregroundStyle(.red).textSelection(.enabled) }
                 if data.string("env") == "imported" {
@@ -94,7 +98,8 @@ struct CertificateView: View {
                 Section("Renewal") {
                     ProviderPicker(provider: $provider)
                     FormInput("Contact email", text: $email, hint: "admin@example.com")
-                    Toggle("Renew automatically", isOn: $renew)
+                    Toggle("Renew automatically", isOn: $renew).disabled(provider.isEmpty)
+                        .onChange(of: provider) { if $0.isEmpty { renew = false } }
                     Text("Certify checks daily at \(library.schedule.string("time")). A staging test creates real DNS records and discards the test certificate.").foregroundStyle(.secondary)
                     HStack {
                         Button("Test saved settings") { perform("Dry") }
@@ -157,7 +162,7 @@ struct CertificateView: View {
             Button(action, role: .destructive) { perform(action) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(["Revoke": "This permanently invalidates the certificate at Let’s Encrypt.",
+            Text(["Revoke": "This permanently invalidates the certificate with its issuing authority.",
                   "Remove": "Files remain on disk. Automation and stored passwords will be removed.",
                   "Renew": "Uses the saved settings and may trigger deployment."][action] ?? "")
         }

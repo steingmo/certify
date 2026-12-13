@@ -13,7 +13,7 @@ struct ToolsView: View {
     @State private var includeKey = false
     @State private var domains = ""
     @State private var host = ""
-    @State private var output = ""
+    @State private var output: JSON = [:]
     let choices = ["replace": "Replace existing certificate", "inspect": "Inspect and verify", "import": "Import to dashboard", "pem": "Export PEM",
                    "pfx": "Export Windows PFX", "der": "Export DER", "cer": "Export CER", "csr": "Generate CSR", "tls": "Check remote TLS"]
     func run() {
@@ -28,7 +28,7 @@ struct ToolsView: View {
             let result = try await library.api("tools", ["action": action, "file": file, "keyFile": key,
                 "password": password, "exportPassword": exportPassword, "includeKey": includeKey,
                 "domains": domains, "host": host, "output": path])
-            output = result.pretty
+            output = result
             if action != "inspect" { password = "" }
             exportPassword = ""
             if action == "import" {
@@ -39,10 +39,10 @@ struct ToolsView: View {
     }
     var body: some View {
         Form {
-            Section("Operation") {
+            Section("Certificate tools") {
                 Picker("Tool", selection: $action) {
-                    ForEach(choices.keys.sorted(), id: \.self) { value in Text(choices[value]!).tag(value) }
-                }.onChange(of: action) { _ in output = "" }
+                    ForEach(["inspect", "import", "replace", "pem", "pfx", "der", "cer", "csr", "tls"], id: \.self) { value in Text(choices[value]!).tag(value) }
+                }.onChange(of: action) { _ in output = [:] }
                 if action == "replace" {
                     Picker("Imported certificate", selection: $replacementID) {
                         Text("Choose a certificate").tag("")
@@ -53,15 +53,19 @@ struct ToolsView: View {
                 } else if action == "tls" { FormInput("Server", text: $host, hint: "www.example.com:443") }
                 else if action == "csr" { FormInput("DNS names", text: $domains, hint: "example.com, *.example.com") }
                 else {
+                    if action == "import" {
+                        Label("Choose a file or drop it here. Include its matching private key if you plan to deploy it.", systemImage: "square.and.arrow.down")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack {
-                        FormInput("Certificate", text: $file, hint: "Drop a PEM, PFX, DER or CER file here")
-                        Button("Choose…") { if let path = chooseFile() { file = path; output = "" } }
+                        FormInput("Certificate", text: $file, hint: "Drop a PFX, P12, PEM, DER or CER file here")
+                        Button("Choose…") { if let path = chooseFile() { file = path; output = [:] } }
                     }
                     HStack {
                         FormInput("Private key", text: $key, hint: "Optional separate PEM file")
                         Button("Choose…") { if let path = chooseFile() { key = path } }
                     }
-                    FormInput("Input password", text: $password, hint: "If encrypted, enter the file password", secure: true)
+                    FormInput("File password", text: $password, hint: "If encrypted, enter the file password", secure: true)
                     if action == "pfx" { FormInput("Export password", text: $exportPassword, hint: "Create a password for the PFX", secure: true) }
                     if action == "pem" { Toggle("Include unencrypted private key", isOn: $includeKey) }
                     if action == "import" { Text("Copies the certificate and any supplied key to Application Support. Imported keys are stored unencrypted with owner-only permissions.") }
@@ -79,7 +83,15 @@ struct ToolsView: View {
                 ReplacementForm(cert: c).id(c.id)
             }
             if !output.isEmpty {
-                Section("Result") { Text(output).font(.body.monospaced()).textSelection(.enabled) }
+                Section("Result") {
+                    ForEach(output.keys.sorted(), id: \.self) { field in
+                        let names = ["validFrom": "Valid from", "validUntil": "Valid until", "keyMatch": "Key match", "names": "DNS names"]
+                        LabeledContent(names[field] ?? field.capitalized) {
+                            Text(String(describing: output[field] ?? "")).textSelection(.enabled)
+                                .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
             }
         }.formStyle(.grouped)
         .onAppear {
@@ -89,13 +101,13 @@ struct ToolsView: View {
                 library.importSource = nil
             }
         }
-        .onChange(of: file) { _ in output = ""; password = "" }
-        .onChange(of: key) { _ in output = "" }
+        .onChange(of: file) { _ in output = [:]; password = ""; key = "" }
+        .onChange(of: key) { _ in output = [:] }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first, first.isFileURL else { return false }
             if action == "replace" { return false }
             if action != "import" { action = "inspect" }
-            file = first.path; key = ""; password = ""; output = ""
+            file = first.path; key = ""; password = ""; output = [:]
             if action == "inspect", !["pfx", "p12"].contains(first.pathExtension.lowercased()) { run() }
             return true
         }

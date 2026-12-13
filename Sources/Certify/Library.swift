@@ -73,6 +73,7 @@ struct APIError: LocalizedError {
 @MainActor
 final class Library: ObservableObject {
     @Published var page: Page? = .dashboard { didSet { notice = "" } }
+    @Published var focusSearch = false
     @Published var certificates: [Certificate] = []
     @Published var providers: [JSON] = []
     @Published var types: [JSON] = []
@@ -94,7 +95,7 @@ final class Library: ObservableObject {
         page = .tools
     }
     var server: ServerManager?
-    private var lastRefreshed: Date?
+    @Published private(set) var lastRefreshed: Date?
     var attention: Int { certificates.filter { $0.status != "Healthy" }.count }
 
     private func makeRequest(_ route: String, _ body: JSON? = nil, method: String? = nil) throws -> URLRequest {

@@ -13,6 +13,18 @@ struct ProviderPicker: View {
     }
 }
 
+private struct RequestStep: View {
+    let number: Int
+    let title: String
+    var body: some View {
+        HStack(spacing: 9) {
+            Text(String(number)).font(.headline).foregroundStyle(Color.certifyAccent)
+                .frame(width: 24, height: 24).background(Color.certifyAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+            Text(title).font(.headline)
+        }
+    }
+}
+
 struct RequestView: View {
     @EnvironmentObject var library: Library
     @State private var domains = ""
@@ -38,7 +50,7 @@ struct RequestView: View {
         library.perform("Requesting certificate…") {
             let env = ca == "zerossl" ? "production" : environment
             let body: JSON = ["domains": domains, "email": email, "ca": ca, "environment": env,
-                              "saveFolder": folder, "providerId": provider, "autoRenew": renew]
+                              "saveFolder": folder, "providerId": provider, "autoRenew": !provider.isEmpty && renew]
             let result = try await library.api(provider.isEmpty ? "order" : "auto-issue", body)
             if provider.isEmpty {
                 records = result.rows("records")
@@ -50,22 +62,22 @@ struct RequestView: View {
     var body: some View {
         Form {
             if order.isEmpty {
-                Section("Certificate details") {
+                Section {
                     FormInput("Domains", text: $domains, hint: "example.com\n*.example.com", multiline: true)
                     Text("Enter one domain per line. The first names the output folder.").foregroundStyle(.secondary)
-                    FormInput("Contact email", text: $email, hint: "admin@example.com")
                     Picker("Certificate authority", selection: $ca) {
                         Text("Let’s Encrypt").tag("letsencrypt")
                         Text("ZeroSSL").tag("zerossl")
                     }.pickerStyle(.segmented).onChange(of: ca) { next in
-                        if next == "zerossl" { environment = "production" }
+                        environment = next == "zerossl" ? "production" : "staging"
                     }
                     if ca == "letsencrypt" {
                         Picker("Environment", selection: $environment) {
                             Text("Staging").tag("staging")
                             Text("Production").tag("production")
                         }.pickerStyle(.segmented)
-                        if environment == "staging" { Text("Test certificates are untrusted and saved under .staging.").foregroundStyle(.secondary) }
+                        Text(environment == "staging" ? "Staging tests the setup and saves an untrusted certificate under .staging. Choose Production for a live server." : "Production requests a trusted certificate and counts toward issuance limits.")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text(library.zerosslConfigured ? "ZeroSSL issues production 90-day certificates using your saved EAB credentials." : "ZeroSSL requires EAB credentials. Save your EAB KID and HMAC Key in Settings first.")
                             .foregroundStyle(library.zerosslConfigured ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
@@ -77,12 +89,17 @@ struct RequestView: View {
                         FormInput("Save folder", text: $folder, hint: "Application Support/Certify/certs")
                         Button("Choose…") { if let path = chooseFile(folder: true) { folder = path } }
                     }
-                }
-                Section("Validation") {
+                } header: { RequestStep(number: 1, title: "Certificate details") }
+                Section {
+                    FormInput("Contact email", text: $email, hint: "admin@example.com")
                     ProviderPicker(provider: $provider)
-                    if !provider.isEmpty { Toggle("Renew automatically", isOn: $renew) }
-                    else { Text("You’ll need to add DNS TXT records at your provider.").foregroundStyle(.secondary) }
-                }
+                    Toggle("Renew automatically", isOn: Binding(get: { !provider.isEmpty && renew }, set: { renew = $0 }))
+                        .disabled(provider.isEmpty)
+                    Text(provider.isEmpty
+                         ? "You’ll add TXT records manually for each request. Save an account under DNS providers to enable automatic renewal."
+                         : "Certify can create and remove DNS records through this provider.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } header: { RequestStep(number: 2, title: "Verification and renewal") }
                 Section {
                     if ca == "zerossl" {
                         Link("ZeroSSL subscriber agreement", destination: URL(string: "https://zerossl.com/terms-of-service/")!)
@@ -90,11 +107,11 @@ struct RequestView: View {
                         Link("Let’s Encrypt subscriber agreement", destination: URL(string: "https://letsencrypt.org/repository/")!)
                     }
                     Text("By continuing you agree to the subscriber agreement. Reissuing to an existing folder replaces its files and resets its automation settings.")
-                    Button("Continue") { if ca == "zerossl" || environment == "production" { confirm = true } else { submit() } }
+                    Button(provider.isEmpty ? "Get DNS records" : environment == "staging" ? "Request test certificate" : "Request certificate") { if ca == "zerossl" || environment == "production" { confirm = true } else { submit() } }
                         .buttonStyle(.borderedProminent).disabled(domains.isEmpty || email.isEmpty || (ca == "zerossl" && !library.zerosslConfigured))
                 }
             } else {
-                Section("Add these TXT records, then check DNS") {
+                Section {
                     ForEach(records.indices, id: \.self) { i in
                         let rec = records[i]
                         if rec.string("status") == "valid" {
@@ -127,10 +144,10 @@ struct RequestView: View {
                             library.perform("Verifying…") { try await issued(library.api("issue", ["id": order])) }
                         }.buttonStyle(.borderedProminent)
                     }
-                }
+                } header: { RequestStep(number: 3, title: "Add these TXT records, then check DNS") }
             }
         }.formStyle(.grouped)
-        .confirmationDialog("Request a production certificate? Let’s Encrypt rate limits apply.", isPresented: $confirm) {
+        .confirmationDialog(ca == "zerossl" ? "Request a production certificate from ZeroSSL?" : "Request a production certificate from Let’s Encrypt? Rate limits apply.", isPresented: $confirm) {
             Button("Request production certificate") { submit() }
         }
     }

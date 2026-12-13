@@ -9,6 +9,8 @@ struct FormInput: View {
     var multiline = false
     @FocusState private var focused: Bool
     @State private var hovering = false
+    @State private var revealed = false
+    @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var enabled
 
@@ -32,7 +34,7 @@ struct FormInput: View {
                     Image(systemName: "lock").foregroundStyle(.secondary).accessibilityHidden(true)
                 }
                 Group {
-                    if secure {
+                    if secure && !revealed {
                         SecureField(label, text: $text, prompt: prompt)
                     } else if multiline {
                         TextField(label, text: $text, prompt: prompt, axis: .vertical).lineLimit(3...8)
@@ -46,12 +48,27 @@ struct FormInput: View {
                 .multilineTextAlignment(.leading)
                 .focused($focused)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if secure {
+                    Button {
+                        revealed.toggle()
+                        focused = true
+                    } label: {
+                        Image(systemName: revealed ? "eye.slash" : "eye")
+                            .frame(width: 22, height: 18).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .accessibilityLabel(revealed ? "Hide " + label : "Show " + label)
+                    .help(revealed ? "Hide value" : "Show value")
+                }
             }
+            .onChange(of: phase) { if $0 != .active { revealed = false } }
+            .onChange(of: text.isEmpty) { if $0 { revealed = false } }
+            .onDisappear { revealed = false }
             .padding(.horizontal, 10).padding(.vertical, 8)
-            .background(scheme == .dark ? Color.black.opacity(0.26) : Color.white, in: RoundedRectangle(cornerRadius: 7))
+            .background(scheme == .dark ? Color.black.opacity(0.28) : Color(red: 0.972, green: 0.981, blue: 0.992), in: RoundedRectangle(cornerRadius: 7))
             .overlay {
                 RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(focused ? Color.accentColor : Color.primary.opacity(hovering ? 0.55 : 0.32), lineWidth: focused ? 2 : 1)
+                    .strokeBorder(focused ? Color.certifyAccent : Color.primary.opacity(hovering ? 0.55 : 0.32), lineWidth: focused ? 2 : 1)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
