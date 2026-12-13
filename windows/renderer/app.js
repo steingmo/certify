@@ -83,47 +83,15 @@ function certStatus(c) {
 
 /* --------------------------------------------------------------- API */
 async function api(route, body = null, method = null) {
-  const headers = { Authorization: 'Bearer ' + state.config.token };
-  if (body !== null) headers['Content-Type'] = 'application/json';
-  const res = await fetch(`${state.config.url}/api/${route}`, {
-    method: method || (body === null ? 'GET' : 'POST'),
-    headers,
-    body: body === null ? undefined : JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  if (data.jobId) return streamJob(data.jobId);
-  return data;
+  const result = await window.certify.request(route, body, method);
+  if (result.error) throw new Error(result.error);
+  return result.data;
 }
 
-async function streamJob(jobId) {
-  const res = await fetch(`${state.config.url}/api/jobs/${jobId}/stream`, {
-    headers: { Authorization: 'Bearer ' + state.config.token },
-  });
-  if (!res.ok || !res.body) throw new Error('Could not stream job progress.');
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf('\n\n')) !== -1) {
-      const frame = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 2);
-      if (!frame.startsWith('data:')) continue;
-      const job = JSON.parse(frame.slice(5).trim());
-      if (job.log?.length) {
-        state.progress = job.log[job.log.length - 1];
-        renderFeedback();
-      }
-      if (job.status === 'error') throw new Error(job.error || 'Operation failed.');
-      if (job.status === 'done') return job.result || {};
-    }
-  }
-  return {};
-}
+window.certify.onProgress(line => {
+  state.progress = line;
+  renderFeedback();
+});
 
 async function refresh() {
   const reqs = [api('bootstrap')];
@@ -1171,6 +1139,7 @@ async function init() {
   document.getElementById('btn-refresh').onclick = () => perform('Refreshing…', async () => {});
   document.getElementById('btn-updates').onclick = () => window.certify.checkUpdates();
   await refresh();
+  document.title = 'Certify ' + state.config.version;
   setInterval(() => { if (!state.busy) refresh().catch(() => {}); }, 60000);
 }
 

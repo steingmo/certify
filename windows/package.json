@@ -1,6 +1,6 @@
 {
   "name": "certify-windows",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "description": "Certify — SSL/TLS certificate management, automated renewal and deployment for Windows",
   "main": "main.js",
   "scripts": {
@@ -15,6 +15,7 @@
     "electron-builder": "^26.0.12"
   },
   "build": {
+    "afterPack": "./after-pack.js",
     "appId": "com.steingrimosa.certify",
     "productName": "Certify",
     "directories": {
@@ -31,6 +32,7 @@
         "to": "server",
         "filter": [
           "**/*",
+          "!node_modules/**",
           "!data/**",
           "!test-*.js",
           "!certify-dns",

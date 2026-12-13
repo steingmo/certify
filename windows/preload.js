@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('certify', {
+  request: (route, body, method) => ipcRenderer.invoke('certify:request', route, body, method),
+  onProgress: callback => { ipcRenderer.on('certify:progress', (_event, line) => callback(line)); },
   getConfig: () => ipcRenderer.invoke('certify:config'),
   chooseFile: (folder = false) => ipcRenderer.invoke('certify:choose-file', { folder }),
   saveFile: (defaultPath) => ipcRenderer.invoke('certify:save-file', { defaultPath }),

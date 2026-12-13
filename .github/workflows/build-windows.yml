@@ -69,6 +69,11 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
+      - name: Launch portable and installed apps and verify the dashboard
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./windows/test-startup.ps1
+
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:

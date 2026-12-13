@@ -75,12 +75,24 @@ async function startBackend() {
     };
     const timer = setTimeout(() => finish(new Error('Timed out waiting for local Certify backend.')), 20000);
 
+    let reason = '';
+    let output = '';
+    serverProc.stderr.on('data', chunk => {
+      if (settled) return;
+      // Surface only missing package names and error codes, never raw stderr.
+      const line = chunk.toString('utf8');
+      const missing = line.match(/Cannot find module '([@a-zA-Z0-9_./-]+)'/);
+      const code = line.match(/\b(?:EADDRINUSE|EACCES|EPERM|ENOSPC|ERR_UNKNOWN_BUILTIN_MODULE)\b/);
+      if (missing) reason = ' Missing module ' + missing[1] + '. Reinstall Certify.';
+      else if (code) reason = ' ' + code[0] + '.';
+    });
     serverProc.stdout.on('data', (chunk) => {
-      if (chunk.toString('utf8').includes('CERTIFY_READY')) finish();
+      output = (output + chunk.toString('utf8')).slice(-1024);
+      if (output.includes('CERTIFY_READY')) finish();
     });
     serverProc.on('error', (err) => finish(err));
-    serverProc.on('exit', (code) => {
-      if (!settled) finish(new Error(`Local Certify backend exited (${code}).`));
+    serverProc.on('close', (code) => {
+      if (!settled) finish(new Error(`Local Certify backend exited (${code}).${reason}`));
     });
   });
 
@@ -194,9 +206,60 @@ async function checkForUpdates(interactive = false) {
 }
 
 /* --------------------------------------------------------------- IPC */
+// Keep the loopback session in the main process. A file:// renderer
+// cannot perform an authenticated cross-origin fetch to the local server.
+async function requestBackend(route, body, method) {
+  if (!/^[a-zA-Z0-9_?=&/-]+$/.test(route) || ![null, 'GET', 'POST', 'DELETE'].includes(method)) throw new Error('Invalid local request.');
+  const headers = { Authorization: 'Bearer ' + token };
+  if (body !== null) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`${serverUrl}/api/${route}`, {
+    method: method || (body === null ? 'GET' : 'POST'),
+    redirect: 'error',
+    headers,
+    body: body === null ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (data.jobId) return streamJob(data.jobId);
+  return data;
+}
+
+async function streamJob(jobId) {
+  const res = await fetch(`${serverUrl}/api/jobs/${jobId}/stream`, {
+    redirect: 'error',
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  if (!res.ok || !res.body) throw new Error('Could not stream job progress.');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) !== -1) {
+      const frame = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 2);
+      if (!frame.startsWith('data:')) continue;
+      const job = JSON.parse(frame.slice(5).trim());
+      if (job.log?.length) {
+        mainWindow.webContents.send('certify:progress', job.log[job.log.length - 1]);
+      }
+      if (job.status === 'error') throw new Error(job.error || 'Operation failed.');
+      if (job.status === 'done') return job.result || {};
+    }
+  }
+  throw new Error('Job progress stream closed unexpectedly.');
+}
+
+ipcMain.handle('certify:request', async (event, route, body, method) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) throw new Error('Unknown window.');
+  try { return { data: await requestBackend(route, body, method) }; }
+  catch (err) { return { error: err.message }; }
+});
+
 ipcMain.handle('certify:config', () => ({
-  url: serverUrl,
-  token,
   version: app.getVersion(),
   platform: process.platform,
 }));
