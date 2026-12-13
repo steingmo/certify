@@ -301,6 +301,15 @@ private struct InventoryRow: View {
     let cert: Certificate
     let open: () -> Void
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var statusInk: Color {
+        switch cert.status {
+        case "Healthy": return scheme == .dark ? .certifyMint : Color(red: 0.02, green: 0.40, blue: 0.26)
+        case "Due soon", "Out of date": return scheme == .dark ? .yellow : Color(red: 0.55, green: 0.28, blue: 0.02)
+        default: return scheme == .dark ? Color(red: 1, green: 0.60, blue: 0.65) : Color(red: 0.67, green: 0.12, blue: 0.21)
+        }
+    }
 
     var body: some View {
         Button(action: open) {
@@ -313,7 +322,7 @@ private struct InventoryRow: View {
                         Text(cert.inventoryLabel).foregroundStyle(.secondary).font(.subheadline)
                     }.lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                Text(cert.status).font(.caption.bold()).foregroundStyle(cert.color)
+                Text(cert.status).font(.system(size: 12, weight: .semibold)).foregroundStyle(statusInk)
                     .padding(.horizontal, 9).padding(.vertical, 5).background(cert.color.opacity(0.12), in: Capsule())
                     .frame(width: 112, alignment: .leading)
                 VStack(alignment: .leading, spacing: 4) {
