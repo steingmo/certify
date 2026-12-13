@@ -47,10 +47,37 @@ function openssl(args, password = '') {
   } catch { throw new Error('OpenSSL could not read this file. Check its format and password.'); }
 }
 
+// Windows has no bundled OpenSSL CLI. Decode locally without writing a
+// plaintext intermediate file. Some EC bags expose only their ASN.1 value.
+function decodePfx(data, password = '') {
+  const forge = require('node-forge');
+  try {
+    const { asn1, pkcs12, pki } = forge;
+    const pfx = pkcs12.pkcs12FromAsn1(asn1.fromDer(data.toString('binary')), false, password);
+    const parts = [];
+    for (const { safeBags } of pfx.safeContents) {
+      for (const bag of safeBags) {
+        if (bag.type === pki.oids.certBag) {
+          parts.push(bag.cert ? pki.certificateToPem(bag.cert) :
+            forge.pem.encode({ type: 'CERTIFICATE', body: asn1.toDer(bag.asn1).getBytes() }));
+        } else if ([pki.oids.keyBag, pki.oids.pkcs8ShroudedKeyBag].includes(bag.type)) {
+          parts.push(bag.key ? pki.privateKeyToPem(bag.key) :
+            forge.pem.encode({ type: 'PRIVATE KEY', body: asn1.toDer(bag.asn1).getBytes() }));
+        }
+      }
+    }
+    if (!parts.length) throw new Error();
+    return parts.join('\n');
+  } catch {
+    throw new Error('Could not open the PFX. Check the file and its password.');
+  }
+}
+
 function readBundle({ file, keyFile, password }) {
   if (!file || !path.isAbsolute(file)) throw new Error('Choose a certificate file.');
   const data = /\.(pfx|p12)$/i.test(file)
-    ? openssl(['pkcs12', '-in', file, '-nodes', '-passin', 'stdin'], password)
+    ? process.platform === 'win32' ? decodePfx(fs.readFileSync(file), password)
+      : openssl(['pkcs12', '-in', file, '-nodes', '-passin', 'stdin'], password)
     : fs.readFileSync(file);
   const blocks = data.toString().match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [data];
   const certs = blocks.map(b => new crypto.X509Certificate(b));
@@ -83,6 +110,9 @@ async function utility(input, auto) {
   const match = privateKey && leaf.checkPrivateKey(privateKey);
   const pem = certs.map(c => c.toString().trim() + '\n').join('');
   if (action === 'inspect') {
+    if (process.platform === 'win32') return { ...describe(leaf), certificates: certs.length,
+      keyMatch: privateKey ? (match ? 'Matches' : 'Mismatch') : 'No key supplied',
+      trust: 'Local file only. Use Check live TLS to verify a deployed server.' };
     const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'certify-'));
     let trust;
     try {
@@ -125,7 +155,7 @@ async function utility(input, auto) {
   return { message: 'Saved ' + output };
 }
 
-module.exports = { atomic, replaceSet, utility, describe };
+module.exports = { atomic, replaceSet, utility, describe, decodePfx };
 
 // Preview and apply re-read the files. Confirm both fingerprints so changes
 // between selecting a file and approving it invalidate the preview.

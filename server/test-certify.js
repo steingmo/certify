@@ -609,3 +609,13 @@ test('ZeroSSL CA uses production directory, separate account key and Keychain EA
   await post('settings', { action: 'zerossl', clear: true });
   assert.equal((await get('bootstrap')).zerosslConfigured, false);
 });
+
+test('Windows PFX decoder reads encrypted bundles without an OpenSSL executable', () => {
+  const { decodePfx } = require('./files');
+  const encrypted = auto.buildPfx(key, pem, 'private', 'test');
+  const decoded = decodePfx(encrypted, 'private');
+  const leaf = new crypto.X509Certificate(decoded.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)[0]);
+  assert.equal(leaf.fingerprint256, new crypto.X509Certificate(pem).fingerprint256);
+  assert(leaf.checkPrivateKey(crypto.createPrivateKey(decoded)));
+  assert.throws(() => decodePfx(encrypted, 'wrong'), /password/);
+});

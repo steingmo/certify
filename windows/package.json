@@ -1,16 +1,18 @@
 {
   "name": "certify-windows",
-  "version": "3.2.1",
+  "version": "3.3.0",
   "description": "Certify — SSL/TLS certificate management, automated renewal and deployment for Windows",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "test:ui": "node --test test-renderer.js",
     "dist:win": "electron-builder --win --x64 --publish never"
   },
   "dependencies": {
     "electron-updater": "^6.3.9"
   },
   "devDependencies": {
+    "playwright-core": "^1.66.0",
     "electron": "^35.2.0",
     "electron-builder": "^26.0.12"
   },

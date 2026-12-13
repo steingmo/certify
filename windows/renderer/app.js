@@ -12,6 +12,10 @@ const PAGES = [
   { id: 'preferences', label: 'Settings' },
 ];
 
+const navIcons = ['certificate', 'circle-plus', 'rocket', 'globe', 'server', 'calendar-days', 'history', 'wrench', 'bell', 'settings-2'];
+const navGroups = { dashboard: 'Workspace', providers: 'Infrastructure', calendar: 'Management' };
+const icon = (name, size = 18) => `<svg class="icon" width="${size}" height="${size}" aria-hidden="true"><use href="#${name}"/></svg>`;
+
 const DEST_NAMES = {
   sftp: 'SFTP',
   nginx: 'Nginx',
@@ -51,7 +55,8 @@ const state = {
   selectedCertId: null,
   certTab: 'details',
   pendingOrder: null,
-  toolOutput: '',
+  tool: 'inspect',
+  toolOutput: null,
 };
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -93,7 +98,27 @@ window.certify.onProgress(line => {
   renderFeedback();
 });
 
-async function refresh() {
+function navigate(page) {
+  if (page === state.page) return;
+  state.page = page;
+  state.notice = state.error = '';
+  document.getElementById('content').scrollTop = 0;
+  render();
+  if (page === 'activity') refresh(true).catch(showError);
+}
+
+function showError(error) {
+  state.error = error.message;
+  renderFeedback();
+}
+
+function startImport() {
+  state.tool = 'import';
+  state.toolOutput = null;
+  navigate('tools');
+}
+
+async function refresh(background = false) {
   const reqs = [api('bootstrap')];
   if (state.page === 'activity') reqs.push(api('activity?limit=500'));
   const [boot, act] = await Promise.all(reqs);
@@ -107,10 +132,16 @@ async function refresh() {
   if (act) state.events = act.events || [];
   const attention = state.certificates.filter((c) => certStatus(c).text !== 'Healthy').length;
   window.certify.setTraySummary(`${state.certificates.length} certificates · ${attention} need attention`);
+  // Keep live form values and the selection in the user's current control.
+  if (background && (!['dashboard', 'activity', 'calendar', 'deployments'].includes(state.page)
+      || document.querySelector('.modal-backdrop:not(.hidden), dialog[open], input:focus, select:focus, textarea:focus'))) {
+    renderNav();
+    return;
+  }
   render();
 }
 
-async function perform(title, fn) {
+async function perform(title, fn, refreshOnError = false) {
   if (state.busy) return;
   state.busy = true;
   state.progress = title;
@@ -124,34 +155,117 @@ async function perform(title, fn) {
   } finally {
     state.busy = false;
     state.progress = '';
-    try { await refresh(); } catch (e) { state.error = e.message; }
+    if (!state.error || refreshOnError) {
+      try { await refresh(); } catch (e) { state.error ||= e.message; }
+    }
     renderFeedback();
   }
 }
 
 /* ----------------------------------------------------------- Render */
+// Apply the same label and secret controls to dynamically generated forms.
+let fieldNumber = 0;
+function enhanceFields(container) {
+  for (const label of container.querySelectorAll('.field > label:not([for])')) {
+    const control = label.parentElement.querySelector('input,select,textarea');
+    if (!control || label.contains(control)) continue;
+    if (!control.id) control.id = 'control-' + ++fieldNumber;
+    label.htmlFor = control.id;
+  }
+  for (const field of container.querySelectorAll('input[type=password]')) {
+    if (field.closest('.password-wrap')) continue;
+    const wrap = document.createElement('div');
+    wrap.className = 'password-wrap';
+    field.before(wrap);
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'reveal';
+    wrap.append(field, toggle);
+    const update = () => {
+      const hidden = field.type === 'password';
+      toggle.title = hidden ? 'Show password' : 'Hide password';
+      toggle.setAttribute('aria-label', toggle.title);
+      toggle.innerHTML = icon(hidden ? 'eye' : 'eye-off');
+    };
+    toggle.onclick = () => { field.type = field.type === 'password' ? 'text' : 'password'; update(); };
+    update();
+  }
+}
+
+function ask(title, fields, action) {
+  const dialog = document.getElementById('question');
+  dialog.innerHTML = `<form method="dialog"><h2 id="question-title">${esc(title)}</h2>${fields}
+    <div class="flex-row"><button type="button" class="btn">Cancel</button>
+    <button class="btn btn-primary" value="accept">${esc(action)}</button></div></form>`;
+  dialog.setAttribute('aria-labelledby', 'question-title');
+  dialog.returnValue = '';
+  dialog.querySelector('.flex-row button').onclick = () => dialog.close();
+  enhanceFields(dialog);
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      const data = dialog.returnValue === 'accept' ? Object.fromEntries(new FormData(dialog.querySelector('form'))) : null;
+      dialog.replaceChildren();
+      resolve(data);
+    };
+    dialog.showModal();
+  });
+}
+
+const backdrop = document.getElementById('modal-backdrop');
+let previousFocus;
+new MutationObserver(() => {
+  const open = !backdrop.classList.contains('hidden');
+  if (open) previousFocus = document.activeElement;
+  document.querySelector('.shell').inert = open;
+  if (open) backdrop.querySelector('button')?.focus();
+  else {
+    document.getElementById('modal').replaceChildren();
+    previousFocus?.focus();
+    renderFeedback();
+  }
+}).observe(backdrop, { attributes: true, attributeFilter: ['class'] });
+
+document.addEventListener('keydown', event => {
+  if (document.querySelector('dialog[open]')) return;
+  if (!backdrop.classList.contains('hidden')) {
+    if (event.key === 'Escape') backdrop.querySelector('#m-close, #dm-close')?.click();
+    return;
+  }
+  if (event.ctrlKey && event.key.toLowerCase() === 'k' && state.certificates.length) {
+    event.preventDefault();
+    navigate('dashboard');
+    document.getElementById('dash-search')?.select();
+  }
+});
+
 function renderNav() {
   const nav = document.getElementById('nav');
   const attention = state.certificates.filter((c) => certStatus(c).text !== 'Healthy').length;
   const failedDest = state.certificates.reduce((n, c) => n + (c.destinations || []).filter((d) => d.error).length, 0);
-  nav.innerHTML = PAGES.map((p) => {
+  nav.innerHTML = PAGES.map((p, i) => {
     let badge = '';
     if (p.id === 'dashboard' && attention > 0) badge = `<span class="badge">${attention}</span>`;
     if (p.id === 'deployments' && failedDest > 0) badge = `<span class="badge">${failedDest}</span>`;
-    return `<button class="nav-item ${state.page === p.id ? 'active' : ''}" data-page="${p.id}"><span>${esc(p.label)}</span>${badge}</button>`;
+    const active = state.page === p.id;
+    return `${navGroups[p.id] ? `<div class="nav-caption">${navGroups[p.id]}</div>` : ''}
+      <button class="nav-item ${active ? 'active' : ''}" ${active ? 'aria-current="page"' : ''} data-page="${p.id}">
+        ${icon(navIcons[i])}<span>${esc(p.label)}</span>${badge}
+      </button>`;
   }).join('');
-  nav.querySelectorAll('button').forEach((btn) => {
-    btn.onclick = () => {
-      state.page = btn.dataset.page;
-      state.notice = '';
-      state.error = '';
-      refresh().catch((e) => { state.error = e.message; renderFeedback(); });
-    };
-  });
+  nav.querySelectorAll('button').forEach(btn => { btn.onclick = () => navigate(btn.dataset.page); });
 }
 
 function renderFeedback() {
-  const el = document.getElementById('feedback');
+  const footer = document.getElementById('feedback');
+  const modal = document.getElementById('modal');
+  const inside = !document.getElementById('modal-backdrop').classList.contains('hidden');
+  let el = footer;
+  if (inside) {
+    footer.replaceChildren();
+    footer.classList.add('hidden');
+    el = modal.querySelector('.feedback') || modal.appendChild(document.createElement('div'));
+    el.setAttribute('role', 'status');
+  }
   if (state.busy) {
     el.className = 'feedback';
     el.innerHTML = `<span>⏳ ${esc(state.progress || 'Working…')}</span>`;
@@ -188,17 +302,20 @@ function render() {
   else if (state.page === 'alerts') renderAlerts(root);
   else if (state.page === 'preferences') renderSettings(root);
 
+  enhanceFields(root);
   if (state.selectedCertId) renderCertModal();
+  renderFeedback();
 }
 
 /* --------------------------------------------------------- Dashboard */
 function renderDashboard(root) {
   const top = document.getElementById('topbar-actions');
   top.innerHTML = `
-    <button class="btn" id="btn-csv">Export CSV…</button>
-    <button class="btn btn-primary" id="btn-new-cert">+ New certificate</button>
-  `;
-  document.getElementById('btn-new-cert').onclick = () => { state.page = 'request'; render(); };
+    <button class="btn btn-ghost" id="btn-csv" ${state.certificates.length ? '' : 'hidden'}>${icon('download',16)}Export CSV</button>
+    <button class="btn" id="btn-import">${icon('cloud-upload')}Import</button>
+    <button class="btn btn-primary" id="btn-new-cert">${icon('plus')}New certificate</button>`;
+  document.getElementById('btn-new-cert').onclick = () => navigate('request');
+  document.getElementById('btn-import').onclick = startImport;
   document.getElementById('btn-csv').onclick = async () => {
     const filePath = await window.certify.saveFile('certify-inventory.csv');
     if (!filePath) return;
@@ -212,64 +329,92 @@ function renderDashboard(root) {
     renderFeedback();
   };
 
-  const attention = state.certificates.filter((c) => certStatus(c).text !== 'Healthy').length;
-  const filtered = state.certificates.filter((c) => {
-    const text = [...(c.domains || []), c.provider || '', c.env || ''].join(' ').toLowerCase();
-    if (state.query && !text.includes(state.query.toLowerCase())) return false;
-    if (state.filter === 'attention') return certStatus(c).text !== 'Healthy';
-    if (state.filter === 'auto') return !!c.autoRenew;
-    return true;
-  });
-
+  const filters = [
+    ['all', 'All certificates', 'certificate', () => true],
+    ['attention', 'Needs attention', 'triangle-alert', c => certStatus(c).text !== 'Healthy'],
+    ['expiring', 'Expires in 30 days', 'clock-3', c => !c.revoked && certDays(c) > 0 && certDays(c) <= 30],
+    ['auto', 'Auto-renewal', 'repeat-2', c => c.autoRenew && !c.revoked],
+  ];
+  const inventory = state.certificates;
   root.innerHTML = `
-    ${state.schedulerError ? `<div class="card status-orange">⚠ ${esc(state.schedulerError)}</div>` : ''}
-    <div class="toolbar">
-      <div class="segmented">
-        <button data-f="all" class="${state.filter === 'all' ? 'active' : ''}">All (${state.certificates.length})</button>
-        <button data-f="attention" class="${state.filter === 'attention' ? 'active' : ''}">Needs attention (${attention})</button>
-        <button data-f="auto" class="${state.filter === 'auto' ? 'active' : ''}">Automatic</button>
+    ${state.schedulerError ? `<div class="card status-orange">${icon('triangle-alert')} ${esc(state.schedulerError)}</div>` : ''}
+    ${inventory.length ? `
+      <div class="metrics" aria-label="Filter certificates">
+        ${filters.map(([id, title, glyph, matches]) => `
+          <button data-filter="${id}" aria-pressed="${state.filter === id}">
+            <span class="metric-icon">${icon(glyph, 19)}</span>
+            <strong>${inventory.filter(matches).length}</strong><span>${title}</span>
+          </button>`).join('')}
       </div>
-      <div class="spacer"></div>
-      <input type="text" class="search-input" id="dash-search" placeholder="Search domain, environment or provider…" value="${esc(state.query)}" />
-    </div>
-    ${filtered.length === 0 ? `
-      <div class="card empty">
-        <h3>${state.certificates.length ? 'No matching certificates' : 'No certificates yet'}</h3>
-        <p>Request a new Let's Encrypt certificate or import an existing PEM/PFX file.</p>
-        <button class="btn btn-primary" id="btn-go-import">Import certificate…</button>
-      </div>
-    ` : `
-      <div class="list">
-        ${filtered.map((c) => {
-          const st = certStatus(c);
-          const days = certDays(c);
-          return `
-            <div class="row-item clickable" data-cert="${esc(c.id)}">
-              <div>
-                <div class="row-title">${esc(c.domains?.[0] || 'Unknown')}</div>
-                <div class="row-sub">${esc((c.env || '').toUpperCase())} · ${esc(c.provider || 'Manual')}${c.autoRenew ? ' · Auto-renew' : ''}</div>
-              </div>
-              <div style="text-align:right">
-                <div class="${st.cls}">${esc(st.text)}</div>
-                <div class="row-sub">${days === null ? 'Check files' : days > 0 ? `${days} days left` : 'Expired'}</div>
-              </div>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    `}
+      <section class="inventory">
+        <div class="inventory-bar">
+          <h2>Inventory <span id="result-count"></span></h2>
+          <label class="searchbox">${icon('search',17)}<input type="search" id="dash-search" aria-label="Search certificates" placeholder="Search domain or provider" value="${esc(state.query)}" />
+            <kbd>Ctrl K</kbd>
+          </label>
+        </div>
+        <div id="results"></div>
+      </section>` : `
+      <section class="welcome">
+        <div class="art" aria-hidden="true"><div class="paper">${icon('certificate',46)}<i></i><i></i><span>${icon('shield-check',30)}</span></div></div>
+        <h2>Add your first certificate</h2>
+        <p>Bring in a certificate you already have or request a new one.<br>Track its expiry and manage your servers here.</p>
+        <div class="choices">
+          <button id="first-import">${icon('folder-open',24)}<strong>Import a file</strong><span>PFX, P12, PEM or DER</span>${icon('arrow-right')}</button>
+          <button id="first-request">${icon('circle-plus',24)}<strong>Request a certificate</strong><span>Let’s Encrypt or ZeroSSL</span>${icon('arrow-right')}</button>
+        </div>
+      </section>`}
   `;
-
-  root.querySelectorAll('.segmented button').forEach((b) => {
-    b.onclick = () => { state.filter = b.dataset.f; render(); };
+  if (!inventory.length) {
+    root.querySelector('#first-import').onclick = startImport;
+    root.querySelector('#first-request').onclick = () => navigate('request');
+    return;
+  }
+  const results = root.querySelector('#results');
+  const search = root.querySelector('#dash-search');
+  function updateRows() {
+    const matches = filters.find(([id]) => state.filter === id)[3];
+    const rows = inventory.filter(c => matches(c) && [...(c.domains || []), c.provider, c.env, c.ca]
+      .join(' ').toLowerCase().includes(state.query.trim().toLowerCase()));
+    root.querySelector('#result-count').textContent = rows.length;
+    results.innerHTML = rows.length ? `
+      <div class="inventory-row column-labels"><span>Domain</span><span>Status</span><span>Expires</span><span>Renewal</span></div>
+      ${rows.map(c => {
+        const status = certStatus(c);
+        const days = certDays(c);
+        const domain = c.domains?.[0] || 'Unknown';
+        const details = c.env === 'imported' ? 'Imported' : [c.env === 'staging' ? 'Staging' : c.ca === 'zerossl' ? 'ZeroSSL' : 'Let’s Encrypt', c.provider || 'Manual'].join(' · ');
+        return `<button class="inventory-row" data-cert="${esc(c.id)}">
+          <span class="domain-cell"><span class="domain-icon">${icon('shield-check',20)}</span>
+          <span><strong title="${esc(domain)}">${esc(domain)}</strong><small>${esc(details)}</small></span></span>
+          <span class="pill ${status.cls}">${esc(status.text)}</span>
+          <span>${days === null ? 'Unknown' : esc(new Date(c.notAfter).toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'}))}
+          <small>${days === null ? 'Check files' : days > 0 ? `${days} day${days === 1 ? '' : 's'} left` : 'Expired'}</small></span>
+          <span class="renewal">${c.revoked ? 'Off' : c.autoRenew ? icon('repeat-2',15) + 'Auto' : 'Manual'}</span>${icon('chevron-right',16)}
+        </button>`;
+      }).join('')}` : `<div class="empty"><h3>No matching certificates</h3><button class="btn" id="clear-filter">Clear filters</button></div>`;
+  }
+  root.querySelectorAll('[data-filter]').forEach(btn => {
+    btn.onclick = () => {
+      state.filter = btn.dataset.filter;
+      root.querySelectorAll('[data-filter]').forEach(b => b.setAttribute('aria-pressed', b === btn));
+      updateRows();
+    };
   });
-  const search = document.getElementById('dash-search');
-  if (search) search.oninput = () => { state.query = search.value; render(); };
-  const imp = document.getElementById('btn-go-import');
-  if (imp) imp.onclick = () => { state.page = 'tools'; render(); };
-  root.querySelectorAll('[data-cert]').forEach((el) => {
-    el.onclick = () => { state.selectedCertId = el.dataset.cert; state.certTab = 'details'; renderCertModal(); };
-  });
+  updateRows();
+  search.oninput = () => { state.query = search.value; updateRows(); };
+  results.onclick = e => {
+    if (e.target.closest('#clear-filter')) {
+      search.value = state.query = '';
+      root.querySelector('[data-filter="all"]').click();
+      search.focus();
+    }
+    const row = e.target.closest('[data-cert]');
+    if (!row) return;
+    state.selectedCertId = row.dataset.cert;
+    state.certTab = 'details';
+    renderCertModal();
+  };
 }
 
 /* ------------------------------------------------------- Cert Modal */
@@ -369,6 +514,7 @@ function renderCertModal() {
     ${bodyHtml}
   `;
 
+  enhanceFields(modal);
   document.getElementById('m-close').onclick = () => { state.selectedCertId = null; backdrop.classList.add('hidden'); };
   backdrop.onclick = (e) => { if (e.target === backdrop) { state.selectedCertId = null; backdrop.classList.add('hidden'); } };
   modal.querySelectorAll('[data-mtab]').forEach((b) => { b.onclick = () => { state.certTab = b.dataset.mtab; renderCertModal(); }; });
@@ -390,9 +536,11 @@ function renderCertModal() {
 
   const pfxBtn = document.getElementById('m-export-pfx');
   if (pfxBtn) pfxBtn.onclick = async () => {
-    const password = prompt('Enter PFX export password:');
-    if (!password) return;
-    const remember = confirm('Remember this password for automatic renewals?');
+    const input = await ask('Export PFX', `
+      <div class="field"><label>New PFX password</label><input type="password" name="password" required autofocus placeholder="Protect the exported file"></div>
+      <label><input type="checkbox" name="remember"> Remember for future renewals</label>`, 'Export PFX');
+    if (!input) return;
+    const password = input.password, remember = !!input.remember;
     perform('Exporting PFX…', async () => {
       const res = await api(`manage/${cert.id}/export`, { password, remember });
       state.notice = 'Exported ' + res.file;
@@ -403,12 +551,22 @@ function renderCertModal() {
   if (replaceBtn) replaceBtn.onclick = async () => {
     const file = await window.certify.chooseFile(false);
     if (!file) return;
-    const password = prompt('Enter PFX password (leave blank if PEM):') || '';
-    perform('Inspecting replacement…', async () => {
-      const check = await api(`manage/${cert.id}/replacement`, { file, password, confirm: false });
-      const ok = confirm(`Replace ${cert.domains[0]}?\nNew expiry: ${check.validUntil}\nContinue?`);
+    const input = await ask('Compare replacement', `<p class="row-sub">${esc(file)}</p>
+      <div class="field"><label>File password (if encrypted)</label><input type="password" name="password" autofocus placeholder="Enter file password"></div>
+      <div class="field"><label>Separate PEM key (optional)</label><input type="text" name="keyFile" placeholder="Full path to the matching private key"></div>`, 'Compare');
+    if (!input) return;
+    perform('Checking replacement…', async () => {
+      const route = `manage/${cert.id}/replacement`;
+      const { current, replacement, removed } = await api(route, { file, ...input });
+      const ok = await ask('Replace ' + cert.domains[0] + '?', `
+        <dl class="pair"><dt>Current expiry</dt><dd>${esc(current.validUntil)}</dd>
+        <dt>New expiry</dt><dd>${esc(replacement.validUntil)}</dd>
+        <dt>New names</dt><dd>${esc(replacement.names)}</dd>
+        <dt>Fingerprint</dt><dd>${esc(replacement.fingerprint)}</dd></dl>
+        <p>Server settings stay in place. Deploy the new certificate separately.</p>
+        ${removed.length ? `<label class="status-red"><input required type="checkbox" name="accept">I understand these names will lose coverage: ${esc(removed.join(', '))}</label>` : ''}`, 'Replace certificate');
       if (!ok) return;
-      await api(`manage/${cert.id}/replacement`, { file, password, confirm: true });
+      await api(route, { file, ...input, apply: true, before: current.fingerprint, after: replacement.fingerprint, acceptRemoved: !!ok.accept });
       state.notice = 'Certificate replaced. Deploy to push to servers.';
     });
   };
@@ -454,39 +612,34 @@ function renderCertModal() {
   });
 
   const deployAll = document.getElementById('m-deploy-all');
-  if (deployAll) deployAll.onclick = () => perform('Deploying to all servers…', async () => {
-    await api(`manage/${cert.id}/batch`, { ids: cert.destinations.map((d) => d.id) });
-    state.notice = 'Deployed to all servers.';
-  });
+  if (deployAll) deployAll.onclick = () => deploy(cert, cert.destinations);
 
   const manageDest = document.getElementById('m-manage-dest');
   if (manageDest) manageDest.onclick = () => { state.selectedCertId = null; backdrop.classList.add('hidden'); state.page = 'deployments'; render(); };
 
   modal.querySelectorAll('[data-deploy-one]').forEach((b) => {
-    b.onclick = () => perform('Deploying…', async () => {
-      await api(`manage/${cert.id}/batch`, { ids: [b.dataset.deployOne] });
-      state.notice = 'Deployment succeeded.';
-    });
+    b.onclick = () => deploy(cert, cert.destinations.filter(d => d.id === b.dataset.deployOne));
   });
 }
 
 /* ----------------------------------------------------- New Request */
 function renderRequest(root) {
   root.innerHTML = `
-    <div class="card">
-      <h2>Request an ACME certificate</h2>
+    <div class="card" ${state.pendingOrder ? 'hidden' : ''}>
+      <h2><span class="step">1</span>Certificate details</h2>
       <div class="field"><label>Domains (one per line)</label><textarea id="req-domains" placeholder="example.com&#10;*.example.com"></textarea></div>
       <div class="grid-2">
         <div class="field"><label>Certificate authority</label><select id="req-ca"><option value="letsencrypt">Let's Encrypt</option><option value="zerossl">ZeroSSL</option></select></div>
         <div class="field"><label>Environment</label><select id="req-env"><option value="staging">Staging (test)</option><option value="production">Production</option></select></div>
       </div>
       <div class="hint" id="req-ca-hint" style="margin-bottom:12px"></div>
+      </div><div class="card" ${state.pendingOrder ? 'hidden' : ''}><h2><span class="step">2</span>Verification and renewal</h2>
       <div class="grid-2">
         <div class="field"><label>Contact email</label><input type="email" id="req-email" placeholder="admin@example.com" /></div>
         <div class="field">
           <label>DNS provider</label>
           <select id="req-provider">
-            <option value="">Manual DNS-01</option>
+            <option value="">Add TXT records manually</option>
             ${state.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
           </select>
         </div>
@@ -498,15 +651,15 @@ function renderRequest(root) {
           <button class="btn" id="req-browse">Browse…</button>
         </div>
       </div>
-      <div class="field"><label><input type="checkbox" id="req-autorenew" checked /> Enable automatic renewal (when using a DNS provider)</label></div>
+      <div class="field"><label><input type="checkbox" id="req-autorenew" checked /> Renew automatically</label><div class="hint" id="req-renew-hint"></div></div>
       <button class="btn btn-primary" id="req-submit">Request certificate</button>
     </div>
     ${state.pendingOrder ? `
       <div class="card">
-        <h3>Add these DNS TXT records</h3>
+        <h2><span class="step">3</span>Add these DNS TXT records</h2><p>Save each record at your DNS provider, then check DNS before issuing.</p>
         <div class="pre">${esc(state.pendingOrder.records.map((r) => `${r.name}  TXT  ${r.value}`).join('\n'))}</div>
         <div class="flex-row" style="margin-top:10px">
-          <button class="btn" id="req-check-dns">Check DNS</button>
+          <button class="btn" id="req-reset">Start over</button><div class="spacer"></div><button class="btn" id="req-check-dns">Check DNS</button>
           <button class="btn btn-primary" id="req-issue">Verify & Issue</button>
         </div>
       </div>
@@ -525,10 +678,24 @@ function renderRequest(root) {
         : 'ZeroSSL requires EAB credentials — save your EAB KID and HMAC Key in Settings first.';
     } else {
       envEl.disabled = false;
-      hint.textContent = '';
+      hint.textContent = envEl.value === 'staging' ? 'Test your setup without issuing a trusted certificate. Choose Production for a live server.' : 'Production issues a trusted certificate and counts toward issuance limits.';
     }
+    document.getElementById('req-submit').disabled = ca === 'zerossl' && !state.zerosslConfigured;
   };
-  document.getElementById('req-ca').onchange = updateCa;
+  const dns = root.querySelector('#req-provider');
+  const renew = root.querySelector('#req-autorenew');
+  function updateRenewal() {
+    renew.disabled = !dns.value;
+    renew.checked = !!dns.value;
+    root.querySelector('#req-renew-hint').textContent = dns.value ? 'Certify can update DNS records through this provider.' : 'Manual verification requires a TXT record for each request. Add an account under DNS providers to enable automatic renewal.';
+  }
+  dns.onchange = updateRenewal;
+  updateRenewal();
+  document.getElementById('req-env').onchange = updateCa;
+  document.getElementById('req-ca').onchange = () => {
+    if (root.querySelector('#req-ca').value === 'letsencrypt') root.querySelector('#req-env').value = 'staging';
+    updateCa();
+  };
   updateCa();
 
   document.getElementById('req-browse').onclick = async () => {
@@ -557,6 +724,8 @@ function renderRequest(root) {
       state.notice = 'Order created. Add the TXT records and click Verify & Issue.';
     }
   });
+  const reset = root.querySelector('#req-reset');
+  if (reset) reset.onclick = () => { if (confirm('Leave this order and start a new request?')) { state.pendingOrder = null; state.notice = ''; render(); } };
   const chk = document.getElementById('req-check-dns');
   if (chk) chk.onclick = () => perform('Checking DNS…', async () => {
     const res = await api('check-dns?id=' + state.pendingOrder.id);
@@ -572,6 +741,20 @@ function renderRequest(root) {
 }
 
 /* ----------------------------------------------------- Deployments */
+async function deploy(cert, targets) {
+  if (state.busy || !targets.length) return;
+  const items = targets.map(d => [d.host, d.target].filter(Boolean).join(' · '));
+  const accepted = await ask('Deploy ' + cert.domains[0] + '?', `
+    <p>This sends your certificate and private key to the following destinations.</p>
+    <ul>${items.map(item => `<li class="row-sub">${esc(item)}</li>`).join('')}</ul>`,
+    'Deploy to ' + targets.length + (targets.length === 1 ? ' destination' : ' destinations'));
+  if (!accepted) return;
+  await perform('Deploying certificate…', async () => {
+    await api(`manage/${cert.id}/batch`, { ids: targets.map(d => d.id) });
+    state.notice = 'Deployment complete.';
+  }, true);
+}
+
 function renderDeployments(root) {
   const eligible = state.certificates.filter((c) => c.env !== 'staging' && !c.revoked);
   root.innerHTML = `
@@ -627,26 +810,27 @@ function renderDeployments(root) {
   `;
 
   root.querySelectorAll('[data-dm]').forEach((b) => { b.onclick = () => { state.deployByServer = b.dataset.dm === 'srv'; render(); }; });
-  document.getElementById('dep-import').onclick = () => { state.page = 'tools'; render(); };
+  document.getElementById('dep-import').onclick = startImport;
   root.querySelectorAll('[data-batch]').forEach((b) => {
     const c = eligible.find((x) => x.id === b.dataset.batch);
-    b.onclick = () => perform('Deploying all…', async () => { await api(`manage/${c.id}/batch`, { ids: c.destinations.map((d) => d.id) }); state.notice = 'All deployments finished.'; });
+    b.onclick = () => deploy(c, c.destinations);
   });
   root.querySelectorAll('[data-retry]').forEach((b) => {
     const c = eligible.find((x) => x.id === b.dataset.retry);
-    b.onclick = () => perform('Retrying failed…', async () => { await api(`manage/${c.id}/batch`, { ids: c.destinations.filter((d) => d.error).map((d) => d.id) }); state.notice = 'Retry finished.'; });
+    b.onclick = () => deploy(c, c.destinations.filter(d => d.error));
   });
   root.querySelectorAll('[data-verify]').forEach((b) => {
     const c = eligible.find((x) => x.id === b.dataset.verify);
-    b.onclick = () => perform('Verifying live certificates…', async () => { await api(`manage/${c.id}/batch`, { ids: c.destinations.filter((d) => d.endpoint).map((d) => d.id), verify: true }); state.notice = 'All endpoints verified.'; });
+    b.onclick = () => perform('Verifying live certificates…', async () => { await api(`manage/${c.id}/batch`, { ids: c.destinations.filter((d) => d.endpoint).map((d) => d.id), verify: true }); state.notice = 'All endpoints verified.'; }, true);
   });
   root.querySelectorAll('[data-done]').forEach((b) => {
     const [cid, did] = b.dataset.done.split('|');
-    b.onclick = () => perform('Deploying…', async () => { await api(`manage/${cid}/batch`, { ids: [did] }); state.notice = 'Deployed successfully.'; });
+    const c = eligible.find(x => x.id === cid);
+    b.onclick = () => deploy(c, c.destinations.filter(d => d.id === did));
   });
   root.querySelectorAll('[data-vone]').forEach((b) => {
     const [cid, did] = b.dataset.vone.split('|');
-    b.onclick = () => perform('Verifying…', async () => { await api(`manage/${cid}/batch`, { ids: [did], verify: true }); state.notice = 'Live certificate verified.'; });
+    b.onclick = () => perform('Verifying…', async () => { await api(`manage/${cid}/batch`, { ids: [did], verify: true }); state.notice = 'Live certificate verified.'; }, true);
   });
   root.querySelectorAll('[data-rdest]').forEach((b) => {
     const [cid, did] = b.dataset.rdest.split('|');
@@ -739,6 +923,7 @@ function openDestinationModal(certId) {
       </div>
     `;
 
+    enhanceFields(modal);
     document.getElementById('dm-close').onclick = () => backdrop.classList.add('hidden');
     document.getElementById('dm-profile').onchange = (e) => { profileId = e.target.value; draw(); };
     const kEl = document.getElementById('dm-kind');
@@ -807,7 +992,7 @@ function renderProviders(root) {
       <div class="field"><label>${esc(f.label)}</label><input type="${f.secret ? 'password' : 'text'}" data-pf="${esc(f.key)}" placeholder="${esc(f.label)}" /></div>
     `).join('') + (def?.hint ? `<div class="hint" style="margin-bottom:10px">${esc(def.hint)}</div>` : '');
   }
-  document.getElementById('p-type').onchange = drawFields;
+  document.getElementById('p-type').onchange = () => { drawFields(); enhanceFields(root); };
   drawFields();
 
   document.getElementById('p-add').onclick = () => perform('Saving DNS provider…', async () => {
@@ -817,9 +1002,12 @@ function renderProviders(root) {
     state.notice = 'DNS provider saved.';
   });
   root.querySelectorAll('[data-ptest]').forEach((b) => {
-    b.onclick = () => {
-      const domain = prompt('Enter a domain (without wildcard) to test TXT record creation:');
-      if (!domain) return;
+    b.onclick = async () => {
+      const result = await ask('Test DNS provider', `<div class="field"><label>Domain without wildcard</label>
+        <input type="text" name="domain" required autofocus placeholder="example.com"></div>
+        <p>Certify creates and removes a temporary TXT record.</p>`, 'Test provider');
+      if (!result) return;
+      const domain = result.domain;
       perform('Testing DNS provider…', async () => {
         const res = await api(`providers/${b.dataset.ptest}/test`, { domain: domain.trim() });
         state.notice = res.message;
@@ -866,9 +1054,14 @@ function renderServers(root) {
 
   const toggleCreds = () => {
     const k = document.getElementById('s-kind').value;
+    const host = document.getElementById('s-host');
+    host.placeholder = isWinRM(k) ? 'server.example.com:5986' : k === 'synology' ? 'nas.example.com:5001' : k === 'azure' ? 'my-vault' : 'user@server.example.com';
     document.getElementById('s-creds').style.display = usesLogin(k) ? 'grid' : 'none';
   };
-  document.getElementById('s-kind').onchange = toggleCreds;
+  document.getElementById('s-kind').onchange = () => {
+    for (const id of ['s-host','s-user','s-pass']) document.getElementById(id).value = '';
+    toggleCreds();
+  };
   toggleCreds();
 
   document.getElementById('s-save').onclick = () => perform('Saving server profile…', async () => {
@@ -974,51 +1167,65 @@ function renderActivity(root) {
 
 /* ----------------------------------------------------------- Tools */
 function renderTools(root) {
-  root.innerHTML = `
-    <div class="card">
-      <h2>Inspect, Import or Convert Certificate</h2>
-      <div class="grid-2">
-        <div class="field">
-          <label>Operation</label>
-          <select id="t-action">
-            <option value="inspect">Inspect PEM / PFX / DER</option>
-            <option value="import">Import to Dashboard</option>
-            <option value="convert">Convert format (PEM / PFX / DER)</option>
-            <option value="csr">Generate CSR + Private Key</option>
-            <option value="tls">Check Remote TLS Server</option>
-          </select>
-        </div>
-        <div class="field" id="t-fmt-wrap"><label>Output format / Host</label><input type="text" id="t-extra" placeholder="pem, pfx, der or host:443" /></div>
-      </div>
-      <div class="field" id="t-file-wrap">
-        <label>Certificate file</label>
-        <div class="field-row"><input type="text" id="t-file" placeholder="C:\\certs\\certificate.pfx" /><button class="btn" id="t-pick">Browse…</button></div>
-      </div>
-      <div class="grid-2">
-        <div class="field"><label>Private key file (optional for PEM)</label><div class="field-row"><input type="text" id="t-key" placeholder="Optional privkey.pem" /><button class="btn" id="t-pick-key">Browse…</button></div></div>
-        <div class="field"><label>Password (for PFX)</label><input type="password" id="t-pass" placeholder="PFX password" /></div>
-      </div>
-      <button class="btn btn-primary" id="t-run">Run tool</button>
-      ${state.toolOutput ? `<div class="pre" style="margin-top:12px">${esc(state.toolOutput)}</div>` : ''}
-    </div>
-  `;
-  document.getElementById('t-pick').onclick = async () => { const f = await window.certify.chooseFile(false); if (f) document.getElementById('t-file').value = f; };
-  document.getElementById('t-pick-key').onclick = async () => { const f = await window.certify.chooseFile(false); if (f) document.getElementById('t-key').value = f; };
-  document.getElementById('t-run').onclick = () => perform('Running certificate tool…', async () => {
-    const action = document.getElementById('t-action').value;
-    const extra = document.getElementById('t-extra').value.trim();
-    const res = await api('tools', {
-      action,
-      host: extra,
-      format: extra || 'pem',
-      domains: extra,
-      file: document.getElementById('t-file').value.trim(),
-      keyFile: document.getElementById('t-key').value.trim(),
-      password: document.getElementById('t-pass').value,
+  const actions = { inspect: 'Inspect certificate', import: 'Import certificate', convert: 'Convert certificate', csr: 'Generate CSR', tls: 'Check live TLS' };
+  root.innerHTML = `<section class="card">
+    <div class="field"><label>Tool</label><select id="t-action">${Object.entries(actions).map(([id, name]) =>
+      `<option value="${id}" ${state.tool === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
+    <div id="tool-fields"></div></section><div id="tool-result"></div>`;
+  const select = root.querySelector('#t-action');
+  function draw() {
+    const action = select.value;
+    const pick = (id, label, placeholder) => `<div class="field"><label>${label}</label>
+      <div class="field-row"><input id="${id}" type="text" placeholder="${placeholder}"><button class="btn" data-pick="${id}">${icon('folder-open',16)}Browse…</button></div></div>`;
+    const secret = (id, label, hint) => `<div class="field"><label>${label}</label><input id="${id}" type="password" placeholder="${hint}"></div>`;
+    root.querySelector('#tool-fields').innerHTML = `
+      ${action === 'tls' ? '<div class="field"><label>Server address</label><input type="text" id="t-host" placeholder="example.com:443"></div>'
+      : action === 'csr' ? '<div class="field"><label>DNS names</label><textarea id="t-domains" placeholder="example.com, *.example.com"></textarea></div>'
+      : `${pick('t-file', 'Certificate file', 'Select a PFX, P12, PEM or DER file')}
+         ${secret('t-pass', 'File password (if encrypted)', 'Enter the password for this file')}
+         <details><summary>Use a separate private key</summary>${pick('t-key', 'PEM private key', 'Select a matching key file')}</details>`}
+      ${action === 'import' ? '<p class="hint">Certify saves a local copy. Imported private keys are stored unencrypted in your user profile. You need a matching key to deploy.</p>' : ''}
+      ${action === 'convert' ? `<div class="field"><label>Save as</label><select id="t-format">
+        <option value="pem">PEM certificate chain</option><option value="pfx">PFX with private key</option><option value="der">DER certificate</option><option value="cer">CER certificate</option>
+      </select></div><div id="export-pass" hidden>${secret('t-export','New PFX password','Protect the exported file')}</div>` : ''}
+      <button class="btn btn-primary" id="t-run">${actions[action]}${['convert','csr'].includes(action) ? '…' : ''}</button>`;
+    root.querySelectorAll('[data-pick]').forEach(b => {
+      b.onclick = async () => {
+        const file = await window.certify.chooseFile(false);
+        if (file) root.querySelector('#' + b.dataset.pick).value = file;
+      };
     });
-    state.toolOutput = JSON.stringify(res, null, 2);
-    state.notice = action === 'import' ? 'Imported certificate to Dashboard.' : 'Tool finished.';
-  });
+    const format = root.querySelector('#t-format');
+    if (format) format.onchange = () => { root.querySelector('#export-pass').hidden = format.value !== 'pfx'; };
+    enhanceFields(root);
+    const value = id => root.querySelector('#t-' + id)?.value || '';
+    root.querySelector('#t-run').onclick = async () => {
+      const operation = format?.value || action;
+      const data = { action: operation, host: value('host').trim(), domains: value('domains'), file: value('file').trim(),
+        keyFile: value('key').trim(), password: value('pass'), exportPassword: operation === 'pfx' ? value('export') : '' };
+      if (['convert','csr'].includes(action)) {
+        data.output = await window.certify.saveFile('certificate.' + operation);
+        if (!data.output) return;
+      }
+      perform(actions[action] + '…', async () => {
+        const result = await api('tools', data);
+        if (action === 'import') {
+          state.query = '';
+          state.filter = 'all';
+          state.page = 'dashboard';
+          state.notice = 'Certificate imported. Select it to review details or set up deployment.';
+        } else {
+          state.toolOutput = result;
+          state.notice = result.message || 'Check complete.';
+        }
+      });
+    };
+    root.querySelector('#tool-result').innerHTML = state.toolOutput ? `<section class="card"><h2>Result</h2>
+      <dl class="pair">${Object.entries(state.toolOutput).map(([key, val]) =>
+        `<dt>${esc(key.replace(/([A-Z])/g, ' $1').replace(/^./, c => c.toUpperCase()))}</dt><dd>${esc(val)}</dd>`).join('')}</dl></section>` : '';
+  }
+  select.onchange = () => { state.tool = select.value; state.toolOutput = null; draw(); };
+  draw();
 }
 
 /* --------------------------------------------------- Notifications */
@@ -1134,13 +1341,20 @@ function renderSettings(root) {
 
 /* ------------------------------------------------------------ Boot */
 async function init() {
+  document.getElementById('logo').innerHTML = icon('shield-check', 24);
+  document.getElementById('btn-refresh').innerHTML = icon('refresh-cw', 16) + 'Refresh';
+  document.getElementById('btn-updates').innerHTML = icon('download', 16) + 'Check for updates';
   state.config = await window.certify.getConfig();
   document.getElementById('version-label').textContent = 'v' + state.config.version;
-  document.getElementById('btn-refresh').onclick = () => perform('Refreshing…', async () => {});
+  document.getElementById('btn-refresh').onclick = async () => {
+    if (state.busy) return;
+    try { await refresh(true); state.notice = 'Certificate data refreshed.'; state.error = ''; renderFeedback(); }
+    catch (error) { showError(error); }
+  };
   document.getElementById('btn-updates').onclick = () => window.certify.checkUpdates();
   await refresh();
   document.title = 'Certify ' + state.config.version;
-  setInterval(() => { if (!state.busy) refresh().catch(() => {}); }, 60000);
+  setInterval(() => { if (!state.busy) refresh(true).catch(showError); }, 60000);
 }
 
 init().catch((err) => {

@@ -1,0 +1,86 @@
+// Run with npm run test:ui and a local Chrome or Edge installation.
+const { chromium } = require('playwright-core');
+const { pathToFileURL } = require('node:url');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+test('Windows inventory, import, requests and navigation', async t => {
+  const browser = await chromium.launch({ channel: process.env.TEST_BROWSER || 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1120, height: 730 } });
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  await page.addInitScript(() => {
+    const data = { certificates: [], providers: [{ id: 'id', name: 'My DNS' }], types: [], profiles: [] };
+    window.certify = {
+      getConfig: async () => ({ version: 'test' }), setTraySummary() {}, onProgress() {},
+      chooseFile: async () => 'test.pfx',
+      request: async (route, body) => {
+        if (route === 'tools' && body.action === 'import') {
+          if (body.password !== 'test') return { error: 'Try again' };
+          data.certificates = ['example.com', 'portal.example.org', 'shop.example.com', 'internal.example.com'].map((name,i) =>
+            ({ id: String(i), domains: [name], env: i === 0 ? 'imported' : 'production', autoRenew: i === 2,
+              destinations: i === 0 ? [{ id: 'srv', kind: 'sftp', host: 'test.example.org', target: '/srv' }] : [],
+              notAfter: new Date(Date.now() + [4, 20, 85, 125][i] * 86400000).toISOString() }));
+          return { data: {} };
+        }
+        return { data };
+      },
+    };
+  });
+  await page.goto(pathToFileURL(path.resolve(__dirname, 'renderer/index.html')).href);
+  const click = selector => page.locator(selector).click();
+  await page.waitForSelector('#first-import');
+  if (process.env.UI_SHOTS) await page.screenshot({ path: path.join(process.env.UI_SHOTS, 'empty.png') });
+  await click('#first-import');
+  assert.equal(await page.inputValue('#t-action'), 'import');
+  await click('[data-pick="t-file"]');
+  await click('#t-run');
+  await page.getByText('Try again', { exact: false }).waitFor();
+  assert.equal(await page.inputValue('#t-file'), 'test.pfx');
+  await page.fill('#t-pass', 'test');
+  await click('.reveal');
+  assert.equal(await page.getAttribute('#t-pass','type'), 'text');
+  await click('#t-run');
+  await page.waitForSelector('#dash-search');
+  assert.equal(await page.locator('[data-cert]').count(), 4);
+  if (process.env.UI_SHOTS) await page.screenshot({ path: path.join(process.env.UI_SHOTS, 'inventory.png') });
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('portal');
+  assert.equal(await page.locator('[data-cert]').count(), 1);
+  assert.equal(await page.inputValue('#dash-search'), 'portal');
+  await click('[data-filter="auto"]');
+  await click('#clear-filter');
+  assert.equal(await page.locator('[data-cert]').count(), 4);
+  await click('[data-filter="expiring"]');
+  assert.equal(await page.locator('[data-cert]').count(), 2);
+  await click('[data-cert="0"]');
+  await click('#m-export-pfx');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#modal-backdrop', { state: 'hidden' });
+  await click('[data-page="deployments"]');
+  await click('[data-batch="0"]');
+  assert.match(await page.innerText('#question'), /test.example.org/);
+  await page.keyboard.press('Escape');
+  await click('[data-page="dashboard"]');
+  await click('#btn-new-cert');
+  await page.fill('#req-email', 'me@example.com');
+  assert(await page.isDisabled('#req-autorenew'));
+  await page.selectOption('#req-provider', 'id');
+  assert(await page.isChecked('#req-autorenew'));
+  await click('#btn-refresh');
+  assert.equal(await page.inputValue('#req-email'), 'me@example.com');
+  await page.selectOption('#req-ca', 'zerossl');
+  assert(await page.isDisabled('#req-submit'));
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.setViewportSize({ width: 920, height: 600 });
+  for (const id of await page.locator('[data-page]').evaluateAll(items => items.map(b => b.dataset.page))) {
+    await click('[data-page="' + id + '"]');
+    assert.equal(await page.locator('#content').evaluate(el => el.scrollWidth <= el.clientWidth), true, id);
+    if (process.env.UI_SHOTS) await page.screenshot({ path: path.join(process.env.UI_SHOTS, id + '.png') });
+  }
+  assert.deepEqual(errors, []);
+});
