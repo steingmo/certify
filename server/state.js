@@ -103,7 +103,7 @@ function profile(input, auto) {
     if (!host || !name || rows.some(r => r.id !== id && r.name === name)) throw new Error('Enter a unique profile name and host.');
     if (old && (kind !== old.kind || host !== old.host)) throw new Error('Create a new profile to change the host or type.');
     const del = require('./delivery');
-    del.validate({ kind, host, target: ({ iis: 'test.example', rds: 'RDGateway', 'winrm-iis': 'test.example', 'winrm-rds': 'RDGateway', azure: 'example', synology: 'test' })[kind] || '/srv' });
+    del.validate({ kind, host, target: ({ ...require('./connectors').samples, iis: 'test.example', rds: 'RDGateway', 'winrm-iis': 'test.example', 'winrm-rds': 'RDGateway', azure: 'example', synology: 'test' })[kind] || '/srv' });
     if (del.usesLogin(kind)) {
       if (user && password) auto.keychainSet(profileAccount(id), { user, password });
       else if (!old || user || password) throw new Error('Enter a username and password.');

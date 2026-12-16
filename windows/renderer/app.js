@@ -6,6 +6,7 @@ const PAGES = [
   { id: 'deployments', label: 'Deployments' },
   { id: 'providers', label: 'DNS providers' },
   { id: 'servers', label: 'Servers' },
+  { id: 'team', label: 'Team & fleet' },
   { id: 'calendar', label: 'Expiry calendar' },
   { id: 'activity', label: 'Activity' },
   { id: 'tools', label: 'Certificate tools' },
@@ -13,11 +14,12 @@ const PAGES = [
   { id: 'preferences', label: 'Settings' },
 ];
 
-const navIcons = ['certificate', 'circle-plus', 'shield-check', 'rocket', 'globe', 'server', 'calendar-days', 'history', 'wrench', 'bell', 'settings-2'];
+const navIcons = ['certificate', 'circle-plus', 'shield-check', 'rocket', 'globe', 'server', 'globe', 'calendar-days', 'history', 'wrench', 'bell', 'settings-2'];
 const navGroups = { dashboard: 'Workspace', providers: 'Infrastructure', calendar: 'Management' };
 const icon = (name, size = 18) => `<svg class="icon" width="${size}" height="${size}" aria-hidden="true"><use href="#${name}"/></svg>`;
 
 const DEST_NAMES = {
+  cloudflare:'Cloudflare custom SSL',fortigate:'FortiGate',pfsense:'pfSense REST API v2',unifi:'UniFi Network (Linux)',
   sftp: 'SFTP',
   nginx: 'Nginx',
   apache: 'Apache',
@@ -30,7 +32,7 @@ const DEST_NAMES = {
   script: 'Custom executable',
 };
 const isWinRM = (k) => k === 'winrm-iis' || k === 'winrm-rds';
-const usesLogin = (k) => k === 'synology' || isWinRM(k);
+const usesLogin = (k) => !!devices[k] || k === 'synology' || isWinRM(k);
 
 const state = {
   config: null,
@@ -123,6 +125,7 @@ async function refresh(background = false) {
   const reqs = [api('bootstrap')];
   if (state.page === 'activity') reqs.push(api('activity?limit=500'));
   const [boot, act] = await Promise.all(reqs);
+  state.team = boot.team || {};
   state.health = boot.health || {};
   state.installed = boot.scheduler?.installed;
   state.profiles = boot.profiles || [];
@@ -300,6 +303,7 @@ function render() {
   else if (state.page === 'deployments') renderDeployments(root);
   else if (state.page === 'providers') renderProviders(root);
   else if (state.page === 'servers') renderServers(root);
+  else if (state.page === 'team') renderTeam(root);
   else if (state.page === 'calendar') renderCalendar(root);
   else if (state.page === 'activity') renderActivity(root);
   else if (state.page === 'tools') renderTools(root);
@@ -1060,6 +1064,20 @@ function openDestinationModal(certId, initial = {}) {
       </div>
     `;
 
+    const device=devices[service];
+    if (device) {
+      const target=modal.querySelector('#dm-target');
+      target.placeholder=device[3];
+      target.closest('.field').querySelector('label').textContent=device[2];
+      const note=document.createElement('p');
+      note.className='row-sub';note.textContent=device[5];target.closest('.field').append(note);
+      if (!prof) {
+        for (const [id,label,hint] of [['dm-host',device[0],device[1]],['dm-pass',device[4],initial.id?'Leave blank to keep saved secret':'Required']]) {
+          const el=modal.querySelector('#'+id);el.placeholder=hint;el.closest('.field').querySelector('label').textContent=label;
+        }
+        modal.querySelector('#dm-user').closest('.field').hidden=true;
+      }
+    }
     enhanceFields(modal);
     document.getElementById('dm-close').onclick = () => backdrop.classList.add('hidden');
     document.getElementById('dm-profile').onchange = (e) => { profileId = e.target.value; draw(); };
@@ -1080,7 +1098,7 @@ function openDestinationModal(certId, initial = {}) {
       profileId,
       host: prof ? prof.host : (document.getElementById('dm-host')?.value.trim() || ''),
       target: document.getElementById('dm-target').value.trim(),
-      user: document.getElementById('dm-user')?.value.trim() || '',
+      user: device && !prof && modal.querySelector('#dm-pass').value ? 'api' : document.getElementById('dm-user')?.value.trim() || '',
       password: document.getElementById('dm-pass')?.value || '',
       endpoint: document.getElementById('dm-endpoint').value.trim(),
     });
@@ -1184,6 +1202,107 @@ function renderProviders(root) {
 }
 
 /* --------------------------------------------------------- Servers */
+const devices = {
+  cloudflare:['Zone ID','32-character zone ID','Custom certificate ID','32-character certificate ID','Cloudflare API token','Updates an existing custom edge certificate.'],
+  fortigate:['FortiGate host','firewall.example.com:443','Local certificate name','office-web','FortiGate API token','Imports a global certificate. Existing objects are never deleted. Assign the new certificate to services on the device.'],
+  pfsense:['pfSense host','gateway.example.com','Certificate reference ID','Existing server certificate refid','REST API key','Requires the pfSense REST API v2 package. Reload affected services on the device.'],
+  unifi:['SSH login','admin@controller.example.com','Keystore path','/var/lib/unifi/keystore','Keystore password','Self-hosted Linux Network Server only. Requires Java keytool, RSA and permission to restart the unifi service.']
+};
+
+function renderTeam(root) {
+  const { members=[], rows=[], pending=[], addresses=[], url='' }=state.team || {};
+  const sections=['Server fleet','Microsoft AD CS','Team access','Deployment audit'];
+  const tab=state.teamTab || 0;
+  const field=(label,id,hint,type='text')=>`<div class="field"><label>${label}</label><input type="${type}" id="${id}" placeholder="${hint}"></div>`;
+  const byId=id=>root.querySelector('#'+id);
+  const value=id=>byId(id).value.trim();
+  root.innerHTML=`<div class="segmented">${sections.map((s,i)=>`<button class="${i===tab?'active':''}" data-team="${i}">${s}</button>`).join('')}</div><div id="team-content"></div>`;
+  root.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{state.teamTab=Number(b.dataset.team);render();});
+  const body=byId('team-content');
+  if (tab===0) {
+    body.innerHTML=`<section class="card"><h2>Manage servers</h2>
+      <p class="row-sub">Select destinations across certificates. Review every target before sending keys.</p>
+      <div class="flex-row"><button class="btn" id="all-servers">Select all</button><button class="btn" id="failed-servers">Failed or outdated</button><span id="total"></span></div>
+      ${rows.map((r,i)=>`<label class="fleet-row"><input type="checkbox" data-row="${i}"><span><strong>${esc(r.domain)}</strong> · ${esc(DEST_NAMES[r.kind])}<small>${esc(r.host)} · ${esc(r.target)}</small></span><span>${esc(r.status)}</span></label>`).join('') || '<p>Add your first destination in Deployments.</p>'}
+      <div class="flex-row"><button class="btn" id="check">Test connections</button><button class="btn" id="verify">Verify TLS</button><button class="btn btn-primary" id="deploy">Review deployment…</button></div></section>`;
+    const boxes=[...body.querySelectorAll('[data-row]')];
+    const selected=()=>boxes.filter(b=>b.checked).map(b=>rows[b.dataset.row]);
+    const update=()=>{
+      const items=selected();
+      byId('total').textContent=items.length+' selected';
+      byId('check').disabled=byId('deploy').disabled=!items.length;
+      byId('verify').disabled=!items.some(r=>r.endpoint);
+      byId('verify').textContent='Verify TLS ('+items.filter(r=>r.endpoint).length+')';
+      byId('all-servers').textContent=items.length && items.length===rows.length?'Clear selection':'Select all';
+    };
+    boxes.forEach(b=>b.onchange=update);
+    byId('all-servers').onclick=()=>{const all=selected().length!==rows.length;boxes.forEach(b=>b.checked=all);update();};
+    byId('failed-servers').onclick=()=>{boxes.forEach((b,i)=>b.checked=['Failed','Out of date'].includes(rows[i].status));update();};
+    update();
+    for (const mode of ['check','verify','deploy']) byId(mode).onclick=async()=>{
+      const items=selected().filter(r=>mode!=='verify'||r.endpoint);
+      if (mode==='deploy' && !await ask('Send certificates and private keys?',
+        '<p>Configured scripts and service restarts will run.</p><ul>'+items.map(r=>'<li>'+esc(r.domain+' → '+r.host+' · '+r.target)+'</li>').join('')+'</ul>','Deploy to '+items.length)) return;
+      perform('Processing servers…',async()=>{state.notice=(await api('team/batch',{ids:items.map(r=>r.id),mode})).message;},true);
+    };
+  } else if (tab===1) {
+    body.innerHTML=`<section class="card"><h2>Request an internal certificate</h2>
+      <p class="row-sub">Connect directly to the issuing CA over WinRM HTTPS. The RSA key stays here. Use a server template that accepts DNS names in the request. Issued certificates use manual renewal.</p>
+      <div class="grid-2">${field('CA server','ca-host','ca.example.com:5986')}${field('CA common name','ca-name','Contoso Issuing CA')}${field('Template short name','ca-template','WebServer')}${field('DNS names','ca-names','app.example.com, internal.example.com')}</div>
+      <h3>Windows credentials for submission or retrieval</h3>
+      <div class="grid-2">${field('Windows username','ca-user','user@example.com')}${field('Windows password','ca-password','Used once','password')}</div>
+      <button class="btn btn-primary" id="enroll">Review request…</button></section>
+      <section class="card"><h2>Pending approval</h2>${pending.map((p,i)=>`<div class="care-row">${esc(p.names.join(', '))} · ${esc(p.host)} · #${p.requestId} <button class="btn" data-get="${i}">Retrieve</button> <button class="btn" data-discard="${i}">Discard…</button></div>`).join('')||'No pending requests.'}</section>`;
+    const enroll=async(p,discard=false)=>{
+      const data=p?{id:p.id,discard}:{host:value('ca-host'),ca:value('ca-name'),template:value('ca-template'),domains:value('ca-names')};
+      if (!p && !await ask('Submit to Microsoft AD CS?', '<p>'+esc(data.domains+' → '+data.host+' · '+data.ca+' · '+data.template)+'</p>', 'Submit')) return;
+      if (discard && !await ask('Discard local request?', '<p>This deletes the pending private key. The CA request stays in place.</p>', 'Discard')) return;
+      if (!discard) {data.user=value('ca-user');data.password=byId('ca-password').value;}
+      byId('ca-password').value='';
+      perform('Updating AD CS request…',async()=>{ state.notice=(await api('team/enroll',data)).message; });
+    };
+    byId('enroll').onclick=()=>enroll();
+    body.querySelectorAll('[data-get]').forEach(b=>b.onclick=()=>enroll(pending[b.dataset.get]));
+    body.querySelectorAll('[data-discard]').forEach(b=>b.onclick=()=>enroll(pending[b.dataset.discard],true));
+  } else if (tab===2) {
+    body.innerHTML=`<section class="card"><h2>HTTPS dashboard</h2>
+      <p class="row-sub">Only available while Certify runs. Point DNS at the selected interface and use a trusted certificate for that name. Restart sharing after certificate rotation.</p>
+      ${url?`<p>${esc(url)}</p><button class="btn btn-danger" id="stop">Stop sharing</button>`:`
+      <div class="grid-2"><div class="field"><label>Listen on</label><select id="bind">${addresses.map(a=>'<option>'+esc(a)+'</option>').join('')}</select></div>
+      ${field('Dashboard DNS name','hostname','certify.example.com')}${field('Port','port','8443')}
+      <div class="field"><label>TLS certificate</label><select id="tls"><option value="">Choose certificate</option>${state.certificates.filter(c=>!c.revoked&&c.env!=='staging').map(c=>'<option value="'+esc(c.id)+'">'+esc(c.domains[0]+' · '+(c.notAfter||'').slice(0,10))+'</option>').join('')}</select></div></div>
+      <button class="btn btn-primary" id="share">Start HTTPS dashboard</button>`}</section>
+      <section class="card"><h2>Team members</h2>
+      <p class="row-sub">Viewers see certificate and server status. Operators can also verify saved TLS endpoints. Only this desktop can deploy or manage access. Tokens expire after 30 days.</p>
+      <div class="grid-2">${field('Member name','member','Name or email')}<div class="field"><label>Permission</label><select id="role"><option>Viewer</option><option>Operator</option></select></div></div>
+      <button class="btn" id="grant">Create token</button>
+      ${members.map((m,i)=>`<div class="care-row">${esc(m.name)} · ${esc(m.role)} · Expires ${esc(m.expires.slice(0,10))} <button class="btn" data-revoke="${i}">Revoke</button></div>`).join('')}</section>`;
+    if (url) byId('stop').onclick=()=>perform('Stopping…',()=>api('team/share',{stop:true}));
+    else {
+      byId('port').value='8443';
+      byId('share').onclick=()=>perform('Starting dashboard…',()=>api('team/share',{address:value('bind'),port:value('port'),hostname:value('hostname'),id:value('tls')}));
+    }
+    byId('grant').onclick=()=>perform('Creating access…',async()=>{
+      const {token}=await api('team/member',{name:value('member'),role:value('role')});
+      await ask('Copy this token now','<p>Shown once. Share privately with this member.</p><input type="text" readonly aria-label="Token" value="'+esc(token)+'">','Done');
+    });
+    body.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=async()=>{
+      const m=members[b.dataset.revoke];
+      if (await ask('Revoke access?', '<p>'+esc(m.name)+'</p>','Revoke')) perform('Revoking…',()=>api('team/member',{remove:true,id:m.id}));
+    });
+  } else {
+    body.innerHTML='<section class="card"><div class="flex-row"><h2>Deployment audit</h2><button class="btn" id="export-log">Verify and export all…</button></div><p class="row-sub">Latest 100 events. Export checks the links and hashes in the full local history.</p><div id="ledger">Loading…</div></section>';
+    const ledger=byId('ledger');
+    api('team/events').then(({events=[]})=>{ledger.innerHTML=events.map(e=>`<div class="care-row"><strong>${esc(e.domain)}</strong> · ${esc(e.action)} · ${esc(e.result)}
+      <p>${esc(e.host)} · ${esc(e.target)}</p><small>${esc(new Date(e.at).toLocaleString())} · ${esc(e.actor)} · ${esc(e.source)}</small>
+      <p class="row-sub">${esc(e.fingerprint)} ${esc(e.error)}</p></div>`).join('')||'No deployments recorded yet.';}).catch(showError);
+    byId('export-log').onclick=async()=>{
+      const file=await window.certify.saveFile('certify-audit-'+Date.now()+'.jsonl');
+      if (file) perform('Checking history…',async()=>{state.notice=(await api('team/export',{file})).message;});
+    };
+  }
+}
+
 function renderServers(root) {
   root.innerHTML = `
     <div class="card">
@@ -1217,6 +1336,11 @@ function renderServers(root) {
     const k = document.getElementById('s-kind').value;
     const host = document.getElementById('s-host');
     host.placeholder = isWinRM(k) ? 'server.example.com:5986' : k === 'synology' ? 'nas.example.com:5001' : k === 'azure' ? 'my-vault' : 'user@server.example.com';
+    const device=devices[k];
+    if (device) host.placeholder=device[1];
+    host.closest('.field').querySelector('label').textContent=device?.[0] || 'Host / login';
+    root.querySelector('#s-user').closest('.field').hidden=!!device;
+    root.querySelector('#s-pass').closest('.field').querySelector('label').textContent=device?.[4] || 'Password';
     document.getElementById('s-creds').style.display = usesLogin(k) ? 'grid' : 'none';
   };
   document.getElementById('s-kind').onchange = () => {
@@ -1230,7 +1354,7 @@ function renderServers(root) {
       name: document.getElementById('s-name').value.trim(),
       kind: document.getElementById('s-kind').value,
       host: document.getElementById('s-host').value.trim(),
-      user: document.getElementById('s-user').value.trim(),
+      user: devices[root.querySelector('#s-kind').value] ? 'api' : document.getElementById('s-user').value.trim(),
       password: document.getElementById('s-pass').value,
     });
     state.notice = 'Server profile saved.';

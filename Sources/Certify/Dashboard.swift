@@ -62,7 +62,7 @@ struct WorkspaceSidebar: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     group("Workspace", [.dashboard, .request, .health, .deployments])
-                    group("Infrastructure", [.providers, .servers])
+                    group("Infrastructure", [.providers, .servers, .team])
                     group("Management", [.calendar, .activity, .tools, .alerts, .preferences])
                 }.padding(.vertical, 3)
             }

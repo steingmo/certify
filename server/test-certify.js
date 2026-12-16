@@ -700,3 +700,115 @@ test('independent website checks persist results, deduplicate alerts and track a
   assert(!ops.sites()[0].error);
   state.write('websites.json',[]);
 });
+
+test('AD CS pending approval retrieves a certificate for the original local CSR',async t=>{
+  const enrollment=require('./enrollment'),winrm=require('./winrm'),forge=require('node-forge');
+  let csr;
+  t.mock.method(winrm,'runPowerShell',async(host,login,script,stdin)=>{
+    const data=JSON.parse(Buffer.from(stdin,'base64').toString());
+    assert(!JSON.stringify(data).includes('PRIVATE KEY'));
+    if (!data.requestId) {
+      csr=forge.pki.certificationRequestFromAsn1(forge.asn1.fromDer(Buffer.from(data.csr,'base64').toString('binary')));
+      assert(csr.verify());
+      return {stdout:JSON.stringify({requestId:31,status:5})};
+    }
+    assert.equal(data.requestId,31);
+    const leaf=forge.pki.createCertificate();
+    leaf.publicKey=csr.publicKey;
+    leaf.serialNumber='0a';
+    leaf.validity.notBefore=new Date(Date.now()-1000);
+    leaf.validity.notAfter=new Date(Date.now()+86400000);
+    leaf.setSubject(csr.subject.attributes);
+    leaf.setIssuer([{name:'commonName',value:'Example CA'}]);
+    leaf.setExtensions([{name:'subjectAltName',altNames:[{type:2,value:'office.example.org'}]}]);
+    leaf.sign(forge.pki.privateKeyFromPem(key.toString()),forge.md.sha256.create());
+    const bundle=forge.pkcs7.createSignedData();
+    bundle.addCertificate(leaf);
+    const encode=asn=>forge.util.encode64(forge.asn1.toDer(asn).getBytes());
+    return {stdout:JSON.stringify({requestId:31,status:3,leaf:encode(forge.pki.certificateToAsn1(leaf)),chain:encode(bundle.toAsn1())})};
+  });
+  const input={host:'ca.example.org',ca:'Example CA',user:'test',password:'temporary-test',template:'WebServer',domains:'office.example.org'};
+  await enrollment.enroll(auto,input);
+  const pending=enrollment.pending()[0];
+  assert(!JSON.stringify(pending).includes(input.password));
+  await enrollment.enroll(auto,{id:pending.id,user:input.user,password:input.password});
+  assert.equal(enrollment.pending().length,0);
+  const added=auto.listCertificates().find(c=>c.ca==='adcs');
+  assert.equal(added.domains[0],input.domains);
+  assert(auto.certificateInfo(added).fingerprint);
+});
+
+test('device connectors restrict targets, keep credentials off command lines and validate acknowledgements',async t=>{
+  const connectors=require('./connectors');
+  const login={password:'not-a-real-token'};
+  const files={key:key.toString(),cert:pem,full:pem};
+  const zone='a'.repeat(32),id='b'.repeat(32);
+  const sent=[];
+  t.mock.method(global,'fetch',async(url,opts)=>{
+    sent.push({url,opts});
+    assert.equal(opts.redirect,'error');
+    assert(!url.includes(login.password));
+    const data=url.endsWith('limit=0')?[{id:2,type:'server',refid:'office'}]:{refid:'office'};
+    return {ok:true,json:async()=>({success:true,status:'success',data,result:{id}})};
+  });
+  await connectors.send({kind:'cloudflare',host:zone,target:id},login,files);
+  assert.equal(sent[0].opts.method,'PATCH');
+  assert.equal(JSON.parse(sent[0].opts.body).certificate,pem);
+  await connectors.send({kind:'fortigate',host:'gw.example.org',target:'office'},login,files);
+  assert.equal(sent[1].opts.method,'POST');
+  await connectors.send({kind:'pfsense',host:'pf.example.org',target:'office'},login,files);
+  assert.equal(JSON.parse(sent[3].opts.body).id,2);
+  await assert.rejects(connectors.send({kind:'fortigate',host:'gw.example.org/path',target:'office'},login,files));
+  const ssh=async(host,cmd,data)=>{
+    assert(!cmd.includes(login.password));
+    assert.match(cmd,/systemctl restart unifi/);
+    assert.equal(Buffer.from(data.split('\n')[0],'base64').toString(),login.password);
+    execFileSync('/bin/sh',['-n'],{input:cmd});
+  };
+  await connectors.send({kind:'unifi',host:'user@linux',target:'/var/lib/unifi/keystore'},login,files,ssh,auto);
+});
+
+test('team dashboard isolates desktop routes, limits roles, supports revocation and audits fleet actions',async t=>{
+  const team=require('./team'),https=require('node:https'),state=require('./state');
+  const folder=fs.mkdtempSync(path.join(root,'share-'));
+  auto.writeCertFiles(folder,domains,key,pem);
+  const c=auto.addCertificate({folder,domains,env:'production',destinations:[{id:'one',kind:'nginx',host:'user@linux',target:'/srv/site',endpoint:'www.example.org'}]});
+  const row=team.inventory(auto).find(r=>r.certificate===c.id);
+  const viewer=team.member({name:'Reader',role:'Viewer'}).token;
+  const op=team.member({name:'Tester',role:'Operator'}).token;
+  assert(!JSON.stringify(team.summary(auto)).includes(viewer));
+  assert(!JSON.stringify(state.read('members.json')).includes(viewer));
+  assert.throws(()=>team.member({name:'Owner',role:'Admin'}));
+  t.mock.method(delivery,'monitor',async()=>({}));
+  t.mock.method(delivery,'deploy',async()=>{});
+  const port=30000+crypto.randomInt(18000);
+  await team.share(auto,{address:'127.0.0.1',port,hostname:'example.org',id:c.id});
+  t.after(()=>team.share(auto,{stop:true}));
+  const get=(route,token,method='GET')=>new Promise((resolve,reject)=>{
+    const req=https.request({host:'127.0.0.1',port,servername:'example.org',ca:pem,method,path:route,
+      headers:{Host:'example.org:'+port,Authorization:'Bearer '+token}},res=>{
+      let body='';res.on('data',d=>body+=d);res.on('end',()=>resolve({status:res.statusCode,body}));
+    });
+    req.on('error',reject);req.end();
+  });
+  assert.equal((await get('/inventory','')).status,401);
+  assert.equal((await get('/api/bootstrap',op)).status,404);
+  const list=await get('/inventory',viewer);
+  assert.equal(list.status,200);
+  assert(!list.body.includes(folder) && !list.body.includes('user@linux'));
+  assert.equal((await get('/verify/'+row.id,viewer,'POST')).status,403);
+  assert.equal((await get('/verify/'+row.id,op,'POST')).status,200);
+  team.member({remove:true,id:team.summary(auto).members.find(m=>m.name==='Tester').id});
+  assert.equal((await get('/inventory',op)).status,401);
+  await team.batch(auto,[row.id],'deploy',()=>{});
+  assert.equal(delivery.deploy.mock.callCount(),1);
+  assert.equal(team.events(auto)[0].result,'Verified live');
+  const dest=path.join(folder,'events.jsonl');
+  team.events(auto,dest);
+  assert(fs.readFileSync(dest,'utf8').includes('Tester'));
+  auto.updateCertificate(c.id,{destinations:[{...c.destinations[0],host:'other'}]});
+  await assert.rejects(team.batch(auto,[row.id],'deploy',()=>{}),/Refresh/);
+  assert.equal(delivery.deploy.mock.callCount(),1);
+  auto.updateCertificate(c.id,{revoked:true});
+  assert.equal((await get('/inventory',viewer)).status,503);
+});

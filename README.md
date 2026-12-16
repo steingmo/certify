@@ -26,6 +26,41 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
+## Certify 4.0
+
+Open **Team & fleet** on either desktop.
+
+- **Server fleet** lets you test connections, verify configured TLS endpoints
+  and review a deployment across several certificates. The app checks that
+  each destination and certificate still match the reviewed selection.
+- **Microsoft AD CS** generates a local RSA key and submits a CSR directly to
+  the issuing CA over WinRM HTTPS. Enter the CA common name and template short
+  name. Use a template that accepts the requested DNS names. Return here to
+  retrieve pending requests. Issued certificates appear as manual imports.
+- **Team access** starts a separate HTTPS dashboard for the current app session.
+  Choose a private interface for LAN access, or keep 127.0.0.1 for local access.
+  Point a DNS name at the chosen address, select its trusted certificate and
+  give each member their own 30-day token through a private channel. Viewers
+  see the non-staging, non-revoked inventory and server status. Operators can
+  also check the live TLS fingerprint of existing endpoints. Administration and
+  deployment stay on the desktop. Revoke tokens in Team access. Stop and restart
+  sharing after rotating the dashboard certificate.
+- **Deployment audit** shows recent attempts and results. Verify and export
+  the full local SHA-256-linked history as JSON Lines. Keep separate exports
+  for independent retention. A local administrator can rewrite or delete the
+  database. The log begins with 4.0.
+
+Under **Deployments**, choose a saved profile or a custom destination.
+HTTPS devices must present a trusted certificate. Test with a non-production
+target first. Configure a TLS verification address to check the live result.
+
+| Destination | Target and behavior |
+| --- | --- |
+| Cloudflare | Zone ID, existing custom SSL certificate ID and API token with custom certificate access. Updates that certificate. |
+| FortiGate | FortiOS API token and a local certificate name. Imports into global scope without deleting existing objects. Assign services separately. |
+| pfSense | Requires the pfSense REST API v2 package. Enter its API key and an existing server certificate reference ID. Reload affected services separately. |
+| UniFi Network | Self-hosted Linux server with a Java keystore, SSH, keytool, RSA key, keystore password and restart permission for the unifi service. Does not target UniFi OS consoles. |
+
 ## Certify 3.4 on macOS and Windows
 
 Open **Action center** for the setup guide, background checks, issues, retry times,

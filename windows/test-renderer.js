@@ -13,7 +13,7 @@ test('Windows inventory, import, requests and navigation', async t => {
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
   await page.addInitScript(() => {
-    const data = { certificates: [], providers: [{ id: 'id', name: 'My DNS' }], types: [], profiles: [] };
+    const data = { team:{addresses:['127.0.0.1'],rows:[{id:'a',domain:'example.org',host:'linux',target:'/srv',kind:'nginx',endpoint:'example.org',status:'Failed'}]}, certificates: [], providers: [{ id: 'id', name: 'My DNS' }], types: [], profiles: [] };
     window.certify = {
       getConfig: async () => ({ version: 'test' }), setTraySummary() {}, onProgress() {},
       chooseFile: async () => 'test.pfx',
@@ -91,6 +91,28 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.dragAndDrop('[data-cert="0"]', '.card .flex-row button');
   await page.waitForSelector('#question[open]');
   await page.keyboard.press('Escape');
+  await click('[data-page="team"]');
+  await click('#failed-servers');
+  assert.equal(await page.innerText('#total'),'1 selected');
+  await click('#deploy');
+  assert.match(await page.innerText('#question'), /example.org/);
+  await page.keyboard.press('Escape');
+  await click('[data-team="1"]');
+  assert.equal(await page.getAttribute('#ca-password','type'),'password');
+  await click('[data-team="2"]');
+  assert.equal(await page.inputValue('#bind'),'127.0.0.1');
+  await page.selectOption('#role','Operator');
+  await click('[data-team="3"]');
+  await page.getByText('No deployments recorded yet.').waitFor();
+  await click('[data-page="deployments"]');
+  await click('[data-add-dest="0"]');
+  for (const kind of ['cloudflare','pfsense','fortigate','unifi']) {
+    await page.selectOption('#dm-kind',kind);
+    assert(await page.isHidden('#dm-user'));
+    assert.equal(await page.getAttribute('#dm-pass','type'),'password');
+    assert(await page.isVisible('#dm-target'));
+  }
+  await click('#dm-close');
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.setViewportSize({ width: 920, height: 600 });
   for (const id of await page.locator('[data-page]').evaluateAll(items => items.map(b => b.dataset.page))) {

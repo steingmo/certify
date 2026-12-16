@@ -46,12 +46,14 @@ struct Certificate: Identifiable {
 }
 
 enum Page: String, CaseIterable {
+    case team = "Team & fleet"
     case health = "Action center"
     case dashboard = "Certificates", request = "New certificate", deployments = "Deployments", providers = "DNS providers"
     case servers = "Servers", calendar = "Expiry calendar", activity = "Activity", preferences = "Settings"
     case tools = "Certificate tools", alerts = "Notifications"
     var icon: String {
         switch self {
+        case .team: return "person.2"
         case .health: return "heart.text.square"
         case .dashboard: return "checkmark.seal"
         case .request: return "plus.circle"
@@ -80,6 +82,7 @@ final class Library: ObservableObject {
     @Published var providers: [JSON] = []
     @Published var types: [JSON] = []
     @Published var profiles: [JSON] = []
+    @Published var team: JSON = [:]
     @Published var health: JSON = [:]
     @Published var installed = false
     @Published var schedule: JSON = [:]
@@ -184,6 +187,7 @@ final class Library: ObservableObject {
         providers = bootstrap.rows("providers")
         types = bootstrap.rows("types")
         let sched = bootstrap["scheduler"] as? JSON ?? [:]
+        team = bootstrap["team"] as? JSON ?? [:]
         health = bootstrap["health"] as? JSON ?? [:]
         installed = sched.flag("installed")
         scheduler = sched.string("error")

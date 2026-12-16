@@ -1,6 +1,7 @@
 import SwiftUI
 
 let destinationNames = [
+    "cloudflare":"Cloudflare custom SSL", "fortigate":"FortiGate", "pfsense":"pfSense REST API v2", "unifi":"UniFi Network (Linux)",
     "sftp": "SFTP", "nginx": "Nginx", "apache": "Apache", "iis": "Windows IIS (SSH)",
     "rds": "Remote Desktop Services (SSH)", "winrm-iis": "Windows IIS (WinRM)",
     "winrm-rds": "Remote Desktop Services (WinRM)", "azure": "Azure Key Vault",
@@ -8,7 +9,7 @@ let destinationNames = [
 ]
 
 func isWinRM(_ kind: String) -> Bool { kind == "winrm-iis" || kind == "winrm-rds" }
-func usesLogin(_ kind: String) -> Bool { kind == "synology" || isWinRM(kind) }
+func usesLogin(_ kind: String) -> Bool { devices[kind] != nil || kind == "synology" || isWinRM(kind) }
 
 extension Certificate {
     var canDeploy: Bool { data.string("env") != "staging" && !data.flag("revoked") }
@@ -205,12 +206,12 @@ private struct DestinationEditor: View {
     private var canKeepLogin: Bool { initial.string("profileId").isEmpty && usesLogin(initial.string("kind")) && initial.string("kind") == service && initial.string("host") == host }
     private var ready: Bool {
         guard !target.isEmpty, service == "script" || !address.isEmpty else { return false }
-        return !usesLogin(service) || profile != nil || (!user.isEmpty && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
+        return !usesLogin(service) || profile != nil || ((devices[service] != nil || !user.isEmpty) && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
     }
     private var service: String { profile?.string("kind") ?? kind }
     private var address: String { profile?.string("host") ?? host }
     private var input: JSON {
-        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": user,
+        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": devices[service] != nil && !secret.isEmpty ? "api" : user,
          "password": secret, "profileId": profileID, "endpoint": endpoint, "retryScript": retryScript]
     }
     private func save() {
@@ -247,6 +248,13 @@ private struct DestinationEditor: View {
                 Button("Choose…") { if let path = chooseFile() { target = path } }
             }
             Text("Choose a trusted executable. It runs as you and receives the certificate directory and domain.").foregroundStyle(.secondary)
+        } else if let device = devices[service] {
+            if profile == nil {
+                FormInput(device.host, text:$host, hint:device.hint)
+                FormInput(device.secret, text:$secret, hint:canKeepLogin ? "Leave blank to keep saved secret" : "Required", secure:true)
+            }
+            FormInput(device.target,text:$target,hint:device.example)
+            Text(device.note).foregroundStyle(.secondary)
         } else if service == "azure" {
             if profile == nil { FormInput("Vault name", text: $host, hint: "my-key-vault") }
             FormInput("Certificate name", text: $target, hint: "web-certificate")

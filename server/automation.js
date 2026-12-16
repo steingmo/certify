@@ -400,7 +400,7 @@ function configureDestination(cert, input, remove = false) {
       if (delivery.usesLogin(kind) && !next.profileId) {
         if (user && password) module.exports.keychainSet(account, { user, password });
         else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
-          throw new Error(kind === 'synology' ? 'Enter both DSM username and password for this host.' : 'Enter both WinRM username and password for this host.');
+          throw new Error(require('./connectors').isConnector(kind) ? 'Enter the API token or keystore password.' : kind === 'synology' ? 'Enter both DSM username and password for this host.' : 'Enter both WinRM username and password for this host.');
         }
       }
       if (previous) rows[rows.indexOf(previous)] = next;
@@ -454,9 +454,13 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
       const name = (dest.host || dest.target || dest.kind) + (dest.host && dest.target ? ' · ' + dest.target : '');
       const next = { ...dest, verified: null };
       const onlyCheck = verify || (retry && dest.fingerprint === fingerprint && dest.endpoint);
+      const entry = {domain:cert.domains[0],host:dest.host || 'Local',target:dest.target,kind:dest.kind,
+        action:onlyCheck?'Verify':'Deploy',fingerprint, previousFingerprint:dest.fingerprint || null,
+        source:retry?'Retry':automatic?'Renewal':'Manual',operationId:crypto.randomUUID()};
+      require('./team').record(module.exports,{...entry,result:'Started'});
       log((onlyCheck ? 'Checking ' : 'Deploying to ') + name);
-      if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
       try {
+        if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
         if (!onlyCheck) {
           await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]),
             () => delivery.deploy({ ...cert, delivery: dest }, module.exports), 120000);
@@ -478,6 +482,7 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
         if (automatic && (dest.kind !== 'script' || dest.retryScript)) next.retry = retryState(retry ? dest.retry : null, fingerprint);
         else if (!onlyCheck) next.retry = null;
       }
+      require('./team').record(module.exports,{...entry,result:next.error ? 'Failed' : next.verified ? 'Verified live' : 'Deployed',error:next.error});
       rows[rows.findIndex(d => d.id === dest.id)] = next;
       record(cert.id, (onlyCheck ? 'Verify' : 'Deploy') + ' · ' + name, next.error, deliveryFields(rows),
         [fingerprint, next.verified ? 'Verified live' : '', next.retry?.at ? 'Retry ' + next.retry.at : ''].filter(Boolean).join(' · '));

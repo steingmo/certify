@@ -94,6 +94,7 @@ struct Workspace: View {
             VStack(spacing: 0) {
                 Group {
                     switch library.page ?? .dashboard {
+                    case .team: TeamView()
                     case .health: ActionCenter()
                     case .dashboard: Dashboard()
                     case .request: RequestView()

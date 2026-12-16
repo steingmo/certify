@@ -4,11 +4,12 @@ const tls = require('node:tls');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { describe } = require('./files');
+const connectors = require('./connectors');
 const winrm = require('./winrm');
 const platform = require('./platform');
 
 const isWinrm = (kind) => kind === 'winrm-iis' || kind === 'winrm-rds';
-const usesLogin = (kind) => kind === 'synology' || isWinrm(kind);
+const usesLogin = (kind) => connectors.isConnector(kind) || kind === 'synology' || isWinrm(kind);
 const sshBin = () => platform.sshBinary('ssh');
 const sftpBin = () => platform.sshBinary('sftp');
 
@@ -38,6 +39,7 @@ function run(bin, args, input = '') {
 
 function validate({ kind, host, target }) {
   if (!kind) return;
+  if (connectors.isConnector(kind)) return connectors.validate({kind,host,target});
   if (kind === 'script') {
     if (!path.isAbsolute(target) || !fs.statSync(target).isFile()) throw new Error('Select a trusted executable.');
     if (!platform.isWin) fs.accessSync(target, fs.constants.X_OK);
@@ -120,7 +122,7 @@ try {
 `;
 
 function account(certId, destinationId, kind = 'synology') {
-  const prefix = isWinrm(kind) ? 'winrm-' : 'dsm-';
+  const prefix = connectors.isConnector(kind) ? kind + '-' : isWinrm(kind) ? 'winrm-' : 'dsm-';
   return prefix + certId + (destinationId && destinationId !== 'legacy' ? '-' + destinationId : '');
 }
 
@@ -140,10 +142,20 @@ const services = {
   apache: ['apachectl configtest', 'systemctl reload apache2'],
 };
 
+function connectorSSH(execute) {
+  return (host,command,input) => execute(sshBin(),[...sshOptions,host,command],input);
+}
+
 async function preflight(cert, dest, auto, execute = run) {
   const { host, kind, target } = dest;
   if (!kind) throw new Error('Choose a destination type.');
   validate(dest);
+  if (connectors.isConnector(kind)) {
+    const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
+    const login = dest.profileId ? serviceLogin(cert,dest,auto) : dest.password ? dest : previous && serviceLogin(cert,previous,auto);
+    await connectors.send(dest,login,null,connectorSSH(execute),auto);
+    return 'Connection succeeded. Write and restart permissions are only checked during deployment.';
+  }
   if (kind === 'script') return 'Executable is accessible. It was not run.';
   if (kind === 'synology') {
     const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
@@ -215,6 +227,8 @@ async function deploy(cert, auto, execute = run) {
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||
       new crypto.X509Certificate(read('fullchain.pem')).fingerprint256 !== leaf.fingerprint256) throw new Error('Check certificate validity and key before deploying.');
   validateBundle(leaf, read('fullchain.pem'), cert.delivery);
+  if (connectors.isConnector(kind)) return connectors.send(cert.delivery,serviceLogin(cert,cert.delivery,auto),
+    { key:key.toString(), full:read('fullchain.pem').toString(), cert:read('cert.pem').toString() },connectorSSH(execute),auto);
   if (kind === 'script') return execute(target, [dir, cert.domains[0]]);
   if (kind === 'synology') return synology(host, target, dir, serviceLogin(cert, cert.delivery, auto));
   if (isWinrm(kind)) {

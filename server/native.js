@@ -19,10 +19,13 @@ const delivery = require('./delivery');
 module.exports = function native(app, auto, startJob, serializeCertificates) {
   const ops = require('./operations');
   ops.register(app, auto);
+  const team = require('./team');
+  team.register(app,auto,startJob);
   const providerTypes = Object.entries(auto.dnsProviders).map(([type, p]) => ({ type, label: p.label, hint: p.hint, fields: p.fields }));
   app.get('/api/bootstrap', (req, res) => {
     const providers = auto.listProviders();
     res.json({
+      team: team.summary(auto),
       health: ops.health(auto),
       profiles: state.profiles(),
       schedule: state.settings(),
