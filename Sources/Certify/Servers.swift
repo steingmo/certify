@@ -17,6 +17,19 @@ struct ServerInventory: View {
                 Label("\(entries.filter { $0.status == "Out of date" }.count) outdated", systemImage: "clock").foregroundStyle(.orange)
                 Label("\(entries.filter { $0.status == "Failed" }.count) failed", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
             }
+            let checks = entries.filter { !$0.row.string("endpoint").isEmpty }
+            if !checks.isEmpty {
+                Button("Check live services (\(checks.count))") {
+                    library.perform("Checking services…") {
+                        var failures = [String]()
+                        for entry in checks {
+                            do { try await library.api("manage/" + entry.cert.id + "/batch", ["ids": [entry.row.string("id")], "verify": true]) }
+                            catch { failures.append(entry.host) }
+                        }
+                        library.notice = failures.isEmpty ? "All selected services verified." : "Check failed for " + failures.joined(separator: ", ")
+                    }
+                }
+            }
             if entries.isEmpty { Text("Add a destination under Deployments to see server health.").foregroundStyle(.secondary) }
         }
         ForEach(groups.keys.sorted(), id: \.self) { host in
@@ -26,6 +39,8 @@ struct ServerInventory: View {
                         VStack(alignment: .leading) {
                             Button(binding.cert.name) { library.selection = binding.cert }.buttonStyle(.link)
                             Text((destinationNames[binding.row.string("kind")] ?? "") + " · " + binding.row.string("target")).foregroundStyle(.secondary)
+                            if !binding.row.string("checkedAt").isEmpty { Text("Checked " + timestamp(binding.row.string("checkedAt"))).font(.caption) }
+                            if !binding.row.string("advice").isEmpty { Text(binding.row.string("advice")).font(.callout) }
                             if !binding.row.string("error").isEmpty { Text(binding.row.string("error")).foregroundStyle(.red) }
                         }
                         Spacer()

@@ -1329,3 +1329,37 @@ test('a failed application check cannot mark guarded activation as deployed', as
   const [d]=auto.listCertificates().find(v=>v.id===c.id).destinations;
   assert(!d.fingerprint && !d.verified && d.retry.at);
 });
+
+test('Tomcat setup saves a keystore password without a separate username', t=>{
+  const stored=t.mock.method(auto,'keychainSet',()=>{});
+  const c=auto.addCertificate({...cert,folder:path.join(root,'tomcat45')});
+  const input={name:'Tomcat lab',kind:'tomcat',host:'user@lab.example.org',target:'/opt/tomcat/conf/site.jks',password:'test-only'};
+  state.profile(input,auto);
+  auto.configureDestination(c,input);
+  assert.equal(stored.mock.callCount(),2);
+  assert(!JSON.stringify(auto.listCertificates()).includes(input.password));
+});
+
+test('comparison uses the matching snapshot and calendar omits paused deliveries', ()=>{
+  const ops=require('./operations');
+  const leaf=new crypto.X509Certificate(pem);
+  const d={host:'web',fingerprint:'old',deployedInfo:{fingerprint:'old',issuer:'old issuer'},retry:{queued:true,at:new Date().toISOString(),fingerprint:leaf.fingerprint256}};
+  const fields=ops.comparison(auto,cert,leaf,[d])(d);
+  assert(fields.find(f=>f.label==='Issuer').changed);
+  assert.equal(fields.at(-1).after,leaf.fingerprint256);
+  const c={...cert,autoRenew:true,destinations:[d]};
+  const info={notAfter:leaf.validTo,fingerprint:leaf.fingerprint256};
+  assert.deepEqual(ops.calendar(auto,c,info,{at:new Date()}).map(e=>e.label),['Expires','Renew','Deploy · web']);
+  assert.equal(ops.calendar(auto,{...c,policy:{paused:true}},info,{}).length,1);
+  assert.match(ops.advice('host key verification failed'),/fingerprint/);
+});
+
+test('test messages use only the selected saved webhook', async t=>{
+  const requests=[];
+  t.mock.method(globalThis,'fetch',async url=>{requests.push(url);return {ok:true};});
+  const api={keychainGet:()=>({slack:'https://slack.example',teams:'https://teams.example'})};
+  await delivery.alert(api,'trial',true,'teams');
+  assert.deepEqual(requests,['https://teams.example']);
+  await delivery.alert(api,'trial',true,'slack');
+  assert.equal(requests.at(-1),'https://slack.example');
+});

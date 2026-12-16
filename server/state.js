@@ -105,7 +105,7 @@ function profile(input, auto) {
     const del = require('./delivery');
     del.validate({ kind, host, target: ({ ...require('./connectors').samples, ...require('./integrations').samples, iis: 'test.example', rds: 'RDGateway', 'winrm-iis': 'test.example', 'winrm-rds': 'RDGateway', azure: 'example', synology: 'test' })[kind] || '/srv' });
     if (del.usesLogin(kind)) {
-      if (user && password) auto.keychainSet(profileAccount(id), { user, password });
+      if ((user || kind === 'tomcat') && password) auto.keychainSet(profileAccount(id), { user, password });
       else if (!old || user || password) throw new Error('Enter a username and password.');
     }
     write('servers.json', [...rows.filter(r => r.id !== id), { name, kind, host, id }]);

@@ -142,11 +142,14 @@ struct DestinationSection: View {
                 }
                 if !error.isEmpty {
                     Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    Text(item.string("advice")).font(.callout)
+
                 } else if let date = ISO8601DateFormatter.withMilliseconds.date(from: item.string("lastRun")) {
                     Text("Deployed " + date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
+            if let trace = item["timeline"] as? JSON { DeploymentTrace(trace: trace) }
             if !item.string("endpoint").isEmpty {
                 Button("Verify") { verify([item]) }
             }
@@ -248,12 +251,12 @@ private struct DestinationEditor: View {
     private var canKeepLogin: Bool { initial.string("profileId").isEmpty && usesLogin(initial.string("kind")) && initial.string("kind") == service && initial.string("host") == host }
     private var ready: Bool {
         guard !target.isEmpty, service == "script" || !address.isEmpty else { return false }
-        return !usesLogin(service) || profile != nil || ((devices[service] != nil || service == "rest" || !user.isEmpty) && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
+        return !usesLogin(service) || profile != nil || ((devices[service] != nil || integrations[service]?.user == nil && integrations[service]?.secret != nil || !user.isEmpty) && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
     }
     private var service: String { profile?.string("kind") ?? kind }
     private var address: String { profile?.string("host") ?? host }
     private var input: JSON {
-        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": (devices[service] != nil || service == "rest") && !secret.isEmpty ? "api" : user,
+        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": (devices[service] != nil || (integrations[service]?.user == nil && integrations[service]?.secret != nil)) && !secret.isEmpty ? "api" : user,
          "password": secret, "profileId": profileID, "endpoint": endpoint, "healthPath": healthPath, "retryScript": retryScript]
     }
     private func save() {
@@ -266,6 +269,16 @@ private struct DestinationEditor: View {
     }
 
     var body: some View {
+        DisclosureGroup("Setup guide · " + (destinationNames[service] ?? service)) {
+            Text("1. Choose a server profile or enter a custom connection.")
+            if ["tomcat","sftp","nginx","apache","docker","haproxy","qnap","traefik","unifi","iis","rds"].contains(service) {
+                Text("2. Confirm the host fingerprint and key-based SSH login. Check write permissions and any required non-interactive sudo rules.")
+                if service == "tomcat" { Text("Use the existing keystore under conf, its password and alias. Check keytool and both Tomcat restart scripts.") }
+            } else {
+                Text("2. Check the account or CLI profile and grant access to this target.")
+            }
+            Text("3. Test connection below. Add a TLS address to verify the live certificate, save, then rehearse before deploying.")
+        }.font(.callout)
         Picker("Server profile", selection: $profileID) {
             Text("Custom connection").tag("")
             ForEach(library.profiles.indices, id: \.self) { i in
@@ -423,6 +436,29 @@ private struct DeploymentSchedule: View {
                 }
             } message: {
                 Text("Checks certificate files and destination access. Tomcat receives the private key over SSH for a temporary keystore import. No services restart or scripts run.")
+            }
+    }
+}
+
+private struct DeploymentTrace: View {
+    let trace: JSON
+    @State private var show = false
+    var body: some View {
+        Button { show = true } label: { Image(systemName: "clock.arrow.circlepath") }
+            .help("Deployment timeline").accessibilityLabel("Deployment timeline")
+            .popover(isPresented: $show) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Last deployment").font(.headline)
+                    Text(timestamp(trace.string("at"))).foregroundStyle(.secondary)
+                    let steps = trace.rows("steps")
+                    ForEach(steps.indices, id: \.self) { i in
+                        HStack {
+                            Text(steps[i].string("label"))
+                            Spacer()
+                            Text(String(format: "+%.2f s", (steps[i]["elapsed"] as? Double ?? 0) / 1000)).monospacedDigit()
+                        }
+                    }
+                }.padding().frame(width: 330)
             }
     }
 }

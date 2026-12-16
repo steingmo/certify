@@ -25,7 +25,7 @@ test('Windows inventory, import, requests and navigation', async t => {
         if (route.endsWith('/preview')) {
           const cert = data.certificates.find(c => route.includes('/' + c.id + '/'));
           return { data: { blockers: cert.blocked ? ['The certificate has expired.'] : [], ready: false, items: cert.destinations.filter(d => body.ids.includes(d.id)).map(d =>
-            ({ ...d, change: 'First deployment', effect: 'Uploads the four PEM files over SFTP.', verify: 'No live TLS check is configured.', warnings: ['The saved login for this destination is missing.'] })) } };
+            ({ ...d, comparison:[{label:'Issuer',after:'Test CA'}], change: 'First deployment', effect: 'Uploads the four PEM files over SFTP.', verify: 'No live TLS check is configured.', warnings: ['The saved login for this destination is missing.'] })) } };
         }
         if (route.endsWith('/annotate')) { Object.assign(data.certificates.find(c => route.includes('/' + c.id + '/')), { tags: body.tags.split(',').map(t => t.trim()), notes: body.notes }); return { data: { ok: true } }; }
         if (route === 'tools' && body.action === 'import') {
@@ -34,7 +34,7 @@ test('Windows inventory, import, requests and navigation', async t => {
             ({ id: String(i), domains: [name], env: i === 0 ? 'imported' : 'production', autoRenew: i === 2,
               destinations: i === 0 ? [{ id: 'srv', kind: 'sftp', host: 'test.example.org', target: '/srv' }] : [],
               notAfter: new Date(Date.now() + [4, 20, 85, 125][i] * 86400000).toISOString() }));
-          Object.assign(data.certificates[2], { tags: ['Customer A'], notes: 'Owned by the web team', renewAt: new Date(Date.now() + 9 * 86400000).toISOString(),
+          Object.assign(data.certificates[2], {calendar:[{at:new Date().toISOString(),label:'Retry renewal'}], tags: ['Customer A'], notes: 'Owned by the web team', renewAt: new Date(Date.now() + 9 * 86400000).toISOString(),
             renewSource: 'ari', renewalWindow: { start: new Date().toISOString(), end: new Date(Date.now() + 86400000).toISOString(), explanationURL: '' },
             renewRetry: { count: 2, at: new Date(Date.now() + 7200000).toISOString() }, profile: 'shortlived' });
           Object.assign(data.certificates[3], { ca: 'adcs', env: 'imported', autoRenew: true, adcs: { host: 'ca.example.org', ca: 'Example CA', template: 'WebServer' }, adcsPending: { requestId: 41 } });
@@ -99,6 +99,11 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.keyboard.press('Escape');
   await page.waitForSelector('#modal-backdrop', { state: 'hidden' });
   await click('[data-page="deployments"]');
+  await click('[data-page="calendar"]');
+  assert.match(await page.innerText('#content'),/Retry renewal/);
+  await click('[data-page="servers"]');
+  assert(await page.isDisabled('#check-services'));
+  await click('[data-page="deployments"]');
   await click('[data-policy="0"]');
   await page.check('#question [name=sequential]');
   await page.fill('#question [name=start]', '23:00');
@@ -108,6 +113,7 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.keyboard.press('Escape');
   await click('[data-batch="0"]');
   assert.match(await page.innerText('#question'), /test.example.org[\s\S]*First deployment[\s\S]*saved login/);
+  assert.match(await page.innerText('#question'), /Compare with last deployment/);
   assert(await page.isEnabled('#question button[value=accept]'));
   await page.keyboard.press('Escape');
   await page.evaluate(() => { window.testData.certificates[0].blocked = true; });

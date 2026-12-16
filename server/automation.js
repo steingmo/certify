@@ -397,7 +397,7 @@ function configureDestination(cert, input, remove = false) {
         next.profileId = profile.id;
       }
       if (previous && previous.kind === kind && previous.host === host && previous.target === target) {
-        Object.assign(next, { lastRun: previous.lastRun, fingerprint: previous.fingerprint });
+        Object.assign(next, { lastRun: previous.lastRun, fingerprint: previous.fingerprint, deployedInfo: previous.deployedInfo, timeline: previous.timeline });
         if ((previous.endpoint || '') === next.endpoint && (previous.healthPath || '') === next.healthPath) {
           Object.assign(next, { verified: previous.verified, checkedAt: previous.checkedAt, error: previous.error });
           if (kind !== 'script' || next.retryScript) next.retry = previous.retry;
@@ -406,7 +406,7 @@ function configureDestination(cert, input, remove = false) {
       delivery.validate(next);
       if (rows.some(d => d.id !== id && d.kind === kind && d.host === host && d.target === target)) throw new Error('This destination already exists.');
       if (delivery.usesLogin(kind) && !next.profileId) {
-        if (user && password) module.exports.keychainSet(account, { user, password });
+        if ((user || kind === 'tomcat') && password) module.exports.keychainSet(account, { user, password });
         else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
           throw new Error(require('./integrations').has(kind) ? 'Complete the credentials for this destination.' : require('./connectors').isConnector(kind) ? 'Enter the API token or keystore password.' : kind === 'synology' ? 'Enter both DSM username and password for this host.' : 'Enter both WinRM username and password for this host.');
         }
@@ -510,6 +510,12 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
         log('Queued ' + name);
         continue;
       }
+      const started = Date.now();
+      const steps = [];
+      const step = label => {
+        steps.push({label, elapsed:Date.now()-started});
+        log(label + ' · ' + name);
+      };
       const next = { ...dest, verified: null };
       const onlyCheck = verify || (retry && dest.fingerprint === fingerprint && dest.endpoint);
       const entry = {domain:cert.domains[0],host:dest.host || 'Local',target:dest.target,kind:dest.kind,
@@ -518,18 +524,21 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
       require('./team').record(module.exports,{...entry,result:'Started'});
       log((onlyCheck ? 'Checking ' : 'Deploying to ') + name);
       try {
+        step('Checking certificate');
         if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
         const check = async () => {
-          log('Checking TLS at ' + dest.endpoint);
+          step('Checking TLS at ' + dest.endpoint + (dest.healthPath || ''));
           await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : dest.kind === 'tomcat' ? 8 : 3, dest.healthPath);
           next.checkedAt = new Date().toISOString();
         };
         if (!onlyCheck) {
           const guard = dest.endpoint && ['tomcat','nginx','apache','haproxy','docker','qnap'].includes(dest.kind);
           await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]), async () => {
+            step('Sending certificate');
             await delivery.deploy({ ...cert, delivery: dest }, module.exports, undefined, guard ? check : undefined);
             next.lastRun = new Date().toISOString();
             next.fingerprint = fingerprint;
+            next.deployedInfo = require('./files').describe(new crypto.X509Certificate(fs.readFileSync(path.join(directory(cert),'cert.pem'))));
             if (dest.endpoint && !guard) await check();
           }, 120000);
         } else if (dest.endpoint) await check();
@@ -544,6 +553,10 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
         if (automatic && (dest.kind !== 'script' || dest.retryScript)) next.retry = retryState(retry ? dest.retry : null, fingerprint);
         else if (!onlyCheck) next.retry = null;
       }
+      step(next.error ? 'Failed' : next.verified ? 'Verified live' : 'Deployed');
+      const trace = {at:new Date(started).toISOString(),steps};
+      if (onlyCheck) next.lastVerification = trace;
+      else { next.timeline = trace; next.lastVerification = null; }
       require('./team').record(module.exports,{...entry,result:next.error ? 'Failed' : next.verified ? 'Verified live' : 'Deployed',error:next.error});
       rows[rows.findIndex(d => d.id === dest.id)] = next;
       record(cert.id, (onlyCheck ? 'Verify' : 'Deploy') + ' · ' + name, next.error, deliveryFields(rows),
@@ -598,6 +611,7 @@ function preview(cert, ids) {
   } catch { blockers.push('The certificate, chain or private key file is missing.'); leaf = null; }
   if (leaf && Date.parse(leaf.validTo) <= Date.now()) blockers.push('The certificate has expired.');
   const profiles = state.profiles();
+  const compare = leaf ? require('./operations').comparison(module.exports,cert,leaf,selected) : () => [];
   const items = selected.map(dest => {
     const warnings = [];
     if (leaf) { try { delivery.validateBundle(leaf, full, dest); } catch (err) { warnings.push(friendlyError(err)); } }
@@ -606,9 +620,10 @@ function preview(cert, ids) {
     if (dest.error) warnings.push('Last attempt failed: ' + dest.error);
     return {
       id: dest.id, kind: dest.kind, host: dest.host || '', target: dest.target || '',
+      comparison:compare(dest),
       change: !dest.fingerprint ? 'First deployment' : dest.fingerprint === info?.fingerprint ? 'Already has this certificate — sends it again' : 'Replaces an older certificate',
       effect: effect(dest.kind),
-      verify: dest.endpoint ? 'Then checks that ' + dest.endpoint + ' serves this certificate.' : 'No live TLS check is configured.',
+      verify: dest.endpoint ? 'Then checks that ' + dest.endpoint + ' serves this certificate.' + (dest.healthPath ? ' Also requires HTTP 2xx at '+dest.healthPath+'.' : '') : 'No live TLS check is configured.',
       lastRun: dest.lastRun || null,
       warnings,
     };
@@ -784,7 +799,8 @@ async function renewDue(log = () => {}, timed = false) {
       messages.push(friendlyError(err));
     }
     for (const message of messages) {
-      const text = cert.domains[0] + ' — ' + message;
+      const advice = /fail|error|denied|refused|timed out|different certificate|does not cover|restored|keystore|HTTP [45]/i.test(message) ? require('./operations').advice(message) : '';
+      const text = cert.domains[0] + ' — ' + message + (advice ? '\n' + advice : '');
       log(text);
       try { await delivery.alert(module.exports, text); state.audit('Notification', cert.domains[0], null, message); }
       catch (err) { record(cert.id, 'Notification', friendlyError(err)); log(friendlyError(err)); }

@@ -7,7 +7,7 @@ const PAGES = [
   { id: 'providers', label: 'DNS providers' },
   { id: 'servers', label: 'Servers' },
   { id: 'team', label: 'Team & fleet' },
-  { id: 'calendar', label: 'Expiry calendar' },
+  { id: 'calendar', label: 'Renewal calendar' },
   { id: 'activity', label: 'Activity' },
   { id: 'tools', label: 'Certificate tools' },
   { id: 'alerts', label: 'Notifications' },
@@ -996,6 +996,8 @@ async function deploy(cert, targets) {
       <div class="row-item"><div>
         <div class="row-title">${item.warnings.length ? icon('triangle-alert',15) : icon('circle-check',15)} ${esc(DEST_NAMES[item.kind] || item.kind)} · ${esc([item.host, item.target].filter(Boolean).join(' · '))}</div>
         <div><strong>${esc(item.change)}</strong></div>
+        ${item.comparison?.length ? `<details><summary>Compare with last deployment</summary>
+          ${item.comparison.map(f=>`<p style="overflow-wrap:anywhere"><strong>${esc(f.label)}</strong><br><span class="row-sub">${esc(f.before || 'Earlier value unavailable')}</span><br>→ <span class="${f.changed?'status-orange':''}">${esc(f.after)}</span></p>`).join('')}</details>` : ''}
         <div class="row-sub">${esc(item.effect)}</div>
         <div class="row-sub">${esc(item.verify)}</div>
         ${item.warnings.map(w => `<div class="status-orange">${esc(w)}</div>`).join('')}
@@ -1053,6 +1055,9 @@ function renderDeployments(root) {
                   <div class="row-item">
                     <div>
                       <div class="row-title">${esc(DEST_NAMES[d.kind] || d.kind)} · ${esc([d.host, d.target].filter(Boolean).join(' · '))}</div>
+                      ${d.timeline ? `<details><summary>Deployment timeline · ${esc(new Date(d.timeline.at).toLocaleString())}</summary>
+                        ${d.timeline.steps.map(step=>`<div class="row-sub">+${(step.elapsed/1000).toFixed(2)} s · ${esc(step.label)}</div>`).join('')}</details>` : ''}
+                      ${d.advice ? '<div class="row-sub">'+esc(d.advice)+'</div>':''}
                       <div class="row-sub"><span class="${cls}">${esc(h)}</span>${d.endpoint ? ` · ${esc(d.endpoint)}` : ''}${d.error ? ` — <span class="status-red">${esc(d.error)}</span>` : ''}</div>
                     </div>
                     <div class="flex-row">
@@ -1127,7 +1132,7 @@ function renderDeployments(root) {
 }
 
 function renderByServerHtml(eligible) {
-  const groups = {};
+  const groups = Object.create(null);
   for (const c of eligible) {
     for (const d of c.destinations || []) {
       const host = d.host || 'Local scripts';
@@ -1145,6 +1150,9 @@ function renderByServerHtml(eligible) {
             <div>
               <div class="row-title">${esc(cert.domains?.[0])}</div>
               <div class="row-sub">${esc(DEST_NAMES[dest.kind] || dest.kind)} · ${esc(dest.target)}</div>
+              ${dest.checkedAt ? '<div class="row-sub">Checked '+esc(new Date(dest.checkedAt).toLocaleString())+'</div>':''}
+              ${dest.error ? '<div class="status-red">'+esc(dest.error)+'</div>':''}
+              <div class="row-sub">${esc(dest.advice || '')}</div>
             </div>
             <div class="${destHealth(cert, dest) === 'Verified live' ? 'status-green' : dest.error ? 'status-red' : 'status-muted'}">${esc(destHealth(cert, dest))}</div>
           </div>
@@ -1172,6 +1180,12 @@ function openDestinationModal(certId, initial = {}) {
         <button class="btn btn-sm" id="dm-close">Cancel</button>
       </div>
       <div class="field">
+        <details style="margin-bottom:14px"><summary>Setup guide · ${esc(DEST_NAMES[service] || service)}</summary>
+          <ol><li>Choose a server profile or enter a custom connection.</li>
+          <li>${['tomcat','sftp','nginx','apache','docker','haproxy','qnap','traefik','unifi','iis','rds'].includes(service) ? 'Confirm the SSH fingerprint, key login, write access and required non-interactive sudo rules.' : 'Check the account or CLI profile and grant access to this target.'}
+          ${service==='tomcat'?'Use the keystore under conf, its password and alias. Check keytool and both restart scripts.':''}</li>
+          <li>Test connection below, add a TLS address, save and rehearse before deploying.</li></ol>
+        </details>
         <label>Server profile</label>
         <select id="dm-profile">
           <option value="">Custom connection</option>
@@ -1479,8 +1493,18 @@ function renderTeam(root) {
 }
 
 function renderServers(root) {
+  const active = state.certificates.filter(c=>!c.revoked && c.env!=='staging');
+  const rows = active.flatMap(c=>(c.destinations||[]).map(d=>({c,d})));
+  const checks = rows.filter(r=>r.d.endpoint);
   root.innerHTML = `
     <div class="card">
+      <h2>Server health</h2>
+      <div class="flex-row">
+        ${['Verified live','Out of date','Failed','Queued'].map(label=>`<span class="${label==='Failed'?'status-red':label==='Verified live'?'status-green':'row-sub'}">${rows.filter(r=>destHealth(r.c,r.d)===label).length} ${label}</span>`).join('')}
+        <button class="btn btn-sm" id="check-services" ${checks.length?'':'disabled'}>Check live services (${checks.length})</button>
+      </div>
+      ${rows.length ? '<details><summary>View server bindings</summary>'+renderByServerHtml(active)+'</details>' : ''}
+    </div><div class="card">
       <h2>Reusable server profiles</h2>
       <div class="list" style="margin-bottom:14px">
         ${state.profiles.length ? state.profiles.map((p) => `
@@ -1508,6 +1532,14 @@ function renderServers(root) {
     </div>
   `;
 
+  document.getElementById('check-services').onclick = ()=>perform('Checking services…',async()=>{
+    const failed = [];
+    for (const {c,d} of checks) {
+      try { await api('manage/'+c.id+'/batch',{ids:[d.id],verify:true}); }
+      catch { failed.push(d.host || d.endpoint); }
+    }
+    state.notice = failed.length?'Check failed for '+failed.join(', '):'All selected services verified.';
+  });
   const toggleCreds = () => {
     const k = document.getElementById('s-kind').value;
     const host = document.getElementById('s-host');
@@ -1555,25 +1587,23 @@ function renderCalendar(root) {
   const month = m.getMonth();
   const firstDay = new Date(year, month, 1).getDay();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const monthCerts = state.certificates.filter((c) => {
-    if (!c.notAfter) return false;
-    const d = new Date(c.notAfter);
-    return d.getFullYear() === year && d.getMonth() === month;
-  });
+  const monthCerts = state.certificates.flatMap(c=>(c.calendar || []).map(event=>({...c,event})))
+    .filter(c=>{const date = new Date(c.event.at); return date.getFullYear()===year && date.getMonth()===month;})
+    .sort((a,b)=>Date.parse(a.event.at)-Date.parse(b.event.at));
 
   const cells = [];
   for (let i = 0; i < firstDay; i++) cells.push('<div></div>');
   for (let day = 1; day <= daysInMonth; day++) {
-    const matching = monthCerts.filter((c) => new Date(c.notAfter).getDate() === day);
+    const matching = monthCerts.filter((c) => new Date(c.event.at).getDate() === day);
     cells.push(`
       <button class="cal-cell ${state.calSelectedDay === day ? 'active' : ''}" data-day="${day}">
         <div class="cal-day">${day}</div>
-        ${matching.length ? `<div class="cal-cert ${certStatus(matching[0]).cls}">${esc(matching.length === 1 ? matching[0].domains[0] : `${matching.length} expiring`)}</div>` : ''}
+        ${matching.length ? `<div class="cal-cert ${certStatus(matching[0]).cls}">${esc(matching.length === 1 ? matching[0].event.label : `${matching.length} events`)}</div>` : ''}
       </button>
     `);
   }
 
-  const visible = state.calSelectedDay ? monthCerts.filter((c) => new Date(c.notAfter).getDate() === state.calSelectedDay) : monthCerts;
+  const visible = state.calSelectedDay ? monthCerts.filter((c) => new Date(c.event.at).getDate() === state.calSelectedDay) : monthCerts;
   root.innerHTML = `
     <div class="card">
       <div class="flex-row" style="margin-bottom:12px">
@@ -1583,19 +1613,19 @@ function renderCalendar(root) {
         <button class="btn btn-sm" id="cal-today">Today</button>
         <button class="btn btn-sm" id="cal-next">▶</button>
       </div>
-      <div class="calendar-grid">
+      <p class="row-sub">Renewal and deployment times are estimates in local time. Paused deployments have no scheduled date.</p><div class="calendar-grid">
         ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
         ${cells.join('')}
       </div>
     </div>
     <div class="card">
-      <h3>${state.calSelectedDay ? `Expiring on day ${state.calSelectedDay}` : 'Expiring this month'}</h3>
+      <h3>${state.calSelectedDay ? `Events on day ${state.calSelectedDay}` : 'This month'}</h3>
       ${visible.length ? `<div class="list">${visible.map((c) => `
         <div class="row-item clickable" data-cc="${esc(c.id)}">
-          <div class="row-title">${esc(c.domains?.[0])}</div>
-          <div class="row-sub">${esc(new Date(c.notAfter).toLocaleString())}</div>
+          <div class="row-title">${esc(c.event.label)} · ${esc(c.domains?.[0])}</div>
+          <div class="row-sub">${esc(new Date(c.event.at).toLocaleString())}</div>
         </div>
-      `).join('')}</div>` : '<div class="row-sub">No certificates expire in this period.</div>'}
+      `).join('')}</div>` : '<div class="row-sub">No events in this period.</div>'}
     </div>
   `;
 
@@ -1699,9 +1729,9 @@ function renderAlerts(root) {
   root.innerHTML = `
     <div class="card">
       <h2>Notification channels</h2>
-      <div class="field"><label>Slack webhook URL</label><input type="text" id="n-slack" placeholder="https://hooks.slack.com/services/..." /></div>
-      <div class="field"><label>Microsoft Teams webhook URL</label><input type="text" id="n-teams" placeholder="https://..." /></div>
-      <div class="field"><label>Generic HTTPS webhook URL</label><input type="text" id="n-webhook" placeholder="https://..." /></div>
+      <div class="field"><label>Slack webhook URL</label><input type="password" id="n-slack" placeholder="https://hooks.slack.com/services/..." /></div>
+      <div class="field"><label>Microsoft Teams webhook URL</label><input type="password" id="n-teams" placeholder="https://..." /></div>
+      <div class="field"><label>Generic HTTPS webhook URL</label><input type="password" id="n-webhook" placeholder="https://..." /></div>
       <div class="grid-2">
         <div class="field"><label>SMTP server</label><input type="text" id="n-smtp" placeholder="smtp.office365.com:587" /></div>
         <div class="field"><label>Recipient email</label><input type="email" id="n-to" placeholder="ops@example.com" /></div>
@@ -1712,7 +1742,9 @@ function renderAlerts(root) {
       </div>
       <div class="flex-row">
         <button class="btn btn-primary" id="n-save">Save notifications</button>
-        <button class="btn" id="n-test">Send test</button>
+        <button class="btn" id="n-test">Test all saved</button>
+        <button class="btn" id="n-slack-test">Test saved Slack</button>
+        <button class="btn" id="n-teams-test">Test saved Teams</button>
         <button class="btn btn-danger" id="n-clear">Clear saved</button>
       </div>
     </div>
@@ -1729,6 +1761,12 @@ function renderAlerts(root) {
     });
     state.notice = 'Notification settings saved.';
   });
+  for (const channel of ['slack','teams']) {
+    document.getElementById('n-'+channel+'-test').onclick = async () => {
+      try { await api('notifications',{test:true,channel}); state.error=''; state.notice='Webhook accepted the test.'; renderFeedback(); }
+      catch (err) { showError(err); }
+    };
+  }
   document.getElementById('n-test').onclick = () => perform('Sending test notification…', async () => {
     await api('notifications', { test: true });
     state.notice = 'Test notification sent.';

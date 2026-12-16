@@ -49,7 +49,7 @@ enum Page: String, CaseIterable {
     case team = "Team & fleet"
     case health = "Action center"
     case dashboard = "Certificates", request = "New certificate", deployments = "Deployments", providers = "DNS providers"
-    case servers = "Servers", calendar = "Expiry calendar", activity = "Activity", preferences = "Settings"
+    case servers = "Servers", calendar = "Renewal calendar", activity = "Activity", preferences = "Settings"
     case tools = "Certificate tools", alerts = "Notifications"
     var icon: String {
         switch self {

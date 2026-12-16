@@ -122,7 +122,7 @@ struct NotificationsView: View {
         library.perform("Updating notifications…") {
             try await library.api("notifications", body)
             library.notice = message
-            fields = [:]
+            if body["test"] == nil { fields = [:] }
         }
     }
     var body: some View {
@@ -135,6 +135,12 @@ struct NotificationsView: View {
                 FormInput("Slack webhook", text: $fields.field("slack"), hint: "https://hooks.slack.com/…", secure: true)
                 FormInput("Teams webhook", text: $fields.field("teams"), hint: "Paste your Teams workflow URL", secure: true)
                 FormInput("Custom webhook", text: $fields.field("webhook"), hint: "https://example.com/alerts", secure: true)
+            }
+            Section("Test a saved webhook") {
+                HStack {
+                    Button("Test Slack") { send(["test": true, "channel": "slack"], "Slack accepted the test.") }
+                    Button("Test Teams") { send(["test": true, "channel": "teams"], "Teams accepted the test.") }
+                }
             }
             Section("Email") {
                 FormInput("SMTP server", text: $fields.field("smtp"), hint: "smtp.example.com:587")

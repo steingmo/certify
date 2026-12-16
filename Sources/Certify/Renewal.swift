@@ -190,6 +190,19 @@ struct DeploymentPreview: View {
                                     .foregroundStyle(.secondary).textSelection(.enabled)
                             }
                             Text(item.string("change")).font(.callout.bold())
+                            let fields = item.rows("comparison")
+                            if !fields.isEmpty {
+                                DisclosureGroup("Compare with last deployment") {
+                                    ForEach(fields.indices, id: \.self) { index in
+                                        let field = fields[index]
+                                        VStack(alignment: .leading) {
+                                            Text(field.string("label")).bold()
+                                            Text(field.string("before").isEmpty ? "Earlier value unavailable" : field.string("before")).foregroundStyle(.secondary)
+                                            Text("→ " + field.string("after")).foregroundStyle(field.flag("changed") ? Color.accentColor : .primary)
+                                        }.font(.caption).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                                    }
+                                }
+                            }
                             Text(item.string("effect")).font(.callout)
                             Text(item.string("verify")).font(.callout).foregroundStyle(.secondary)
                             ForEach(warnings, id: \.self) { Text("⚠︎ " + $0).font(.callout).foregroundStyle(.orange) }

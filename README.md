@@ -26,6 +26,35 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
+## Certify 4.4 and 4.5
+
+On macOS and Windows, open **Deployments** and select a certificate. Use the
+setup guide to add a destination and test the connection. The **Rehearse**
+action checks the certificate and target access without activating changes.
+For Tomcat it sends a password-protected bundle through SSH and tests the
+import in a temporary keystore. Other services use their connection tests.
+Scripts are checked for availability and never executed during rehearsal.
+
+- **Deployment schedule** controls automatic deliveries and retries for this
+  certificate. Times are local to the computer running Certify. Windows may
+  cross midnight. Allow at least one 15-minute scheduler interval. A pause
+  leaves renewal, monitoring and manual deployments available. Sequential
+  mode processes one destination at a time within that certificate’s batch.
+- **Verify TLS at** checks the certificate served by the specified host.
+  An optional **HTTPS health path** such as `/health` requires HTTP 2xx
+  without redirects. Choose a direct address for the server being updated.
+  Tomcat, nginx, Apache, Docker, HAProxy and QNAP keep a backup during
+  verification and attempt rollback on failure. Other destinations report
+  errors without reverting the server. Check the service after any rollback.
+- **Previous versions** offers matching, unexpired local backups. Restoring
+  and deploying sends the old key to all saved destinations immediately.
+- **Renewal calendar** shows estimated renewals, queued work and expiry.
+  **Servers** checks live services on demand. Deployment previews compare
+  against recorded deployment data, not a fresh remote read. Open the
+  deployment timeline to see elapsed time for the last attempt.
+- **Notifications** can test saved Slack and Teams webhooks independently.
+  Use a Teams workflow that accepts a JSON object with a text field.
+
 ## Certify 4.2
 
 Open **Deployments → Add destination** or save a reusable connection in

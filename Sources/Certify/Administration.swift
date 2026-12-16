@@ -6,6 +6,7 @@ extension Certificate {
     var verifiable: [JSON] { destinations.filter { !$0.string("endpoint").isEmpty } }
 
     func health(_ d: JSON) -> String {
+        if (d["retry"] as? JSON)?.flag("queued") == true { return "Queued" }
         if !d.string("error").isEmpty { return "Failed" }
         let fingerprint = data.string("fingerprint")
         if fingerprint.isEmpty { return "Missing files" }
@@ -33,24 +34,39 @@ struct ExpiryCalendar: View {
     private var start: Date { cal.dateInterval(of: .month, for: month)!.start }
     private var offset: Int { (cal.component(.weekday, from: start) - cal.firstWeekday + 7) % 7 }
     private var count: Int { cal.range(of: .day, in: .month, for: start)!.count }
-    private var monthCerts: [Certificate] {
-        library.certificates.filter { $0.expiry.map { cal.isDate($0, equalTo: start, toGranularity: .month) } ?? false }
+    private struct Event: Identifiable {
+        let cert: Certificate
+        let date: Date
+        let label: String
+        let id: String
+        var tint: Color { label == "Expires" ? cert.color : .accentColor }
+    }
+    private var monthEvents: [Event] {
+        var events = [Event]()
+        let parser = ISO8601DateFormatter.withMilliseconds
+        for cert in library.certificates {
+            for (index,item) in cert.data.rows("calendar").enumerated() {
+                guard let date = parser.date(from: item.string("at")), cal.isDate(date, equalTo: start, toGranularity: .month) else { continue }
+                events.append(Event(cert: cert, date: date, label: item.string("label"), id: cert.id + String(index)))
+            }
+        }
+        return events.sorted { $0.date < $1.date }
     }
     private func move(_ by: Int) {
         month = cal.date(byAdding: .month, value: by, to: start) ?? Date()
         selected = nil
     }
-    private func dayCell(_ day: Int) -> some View {
+    private func dayCell(_ day: Int, _ events: [Event]) -> some View {
         let date = cal.date(byAdding: .day, value: day - 1, to: start)!
-        let matching = monthCerts.filter { cal.isDate($0.expiry!, inSameDayAs: date) }
+        let matching = events.filter { cal.isDate($0.date, inSameDayAs: date) }
         let active = selected == date
         return Button { selected = active ? nil : date } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Text(String(day)).fontWeight(cal.isDateInToday(date) ? .heavy : .medium)
                     .foregroundStyle(cal.isDateInToday(date) ? Color.accentColor : Color.primary)
-                if let cert = matching.first {
-                    Text(matching.count == 1 ? cert.name : "\(matching.count) expiring")
-                        .lineLimit(1).font(.caption.bold()).foregroundStyle(cert.color)
+                if let event = matching.first {
+                    Text(matching.count == 1 ? event.label : "\(matching.count) events")
+                        .lineLimit(1).font(.caption.bold()).foregroundStyle(event.tint)
                 }
             }
             .padding(8).frame(maxWidth: .infinity, minHeight: 56, alignment: .topLeading)
@@ -67,23 +83,26 @@ struct ExpiryCalendar: View {
                     Button { move(-1) } label: { Image(systemName: "chevron.left") }.help("Previous month")
                     Button { move(1) } label: { Image(systemName: "chevron.right") }.help("Next month")
                 }
+                let events = monthEvents
+                Text("Renewals and deployments are estimates in local time. Paused deployments have no scheduled date.").font(.caption).foregroundStyle(.secondary)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 7)) {
                     ForEach(0..<7, id: \.self) { i in
                         Text(cal.shortWeekdaySymbols[(cal.firstWeekday - 1 + i) % 7]).foregroundStyle(.secondary)
                     }
                     ForEach(0..<offset, id: \.self) { _ in Color.clear.frame(height: 1) }
-                    ForEach(1..<(count + 1), id: \.self) { day in dayCell(day) }
+                    ForEach(1..<(count + 1), id: \.self) { day in dayCell(day, events) }
                 }
                 Divider()
-                Text(selected == nil ? "Expiring this month" : "Expiring on this day").font(.headline)
-                let visible = monthCerts.filter { selected == nil || cal.isDate($0.expiry!, inSameDayAs: selected!) }
-                if visible.isEmpty { Text("No certificates expire in this period.").foregroundStyle(.secondary) }
-                ForEach(visible) { cert in
-                    Button { library.selection = cert } label: {
+                Text(selected == nil ? "This month" : "Selected day").font(.headline)
+                let visible = events.filter { selected == nil || cal.isDate($0.date, inSameDayAs: selected!) }
+                if visible.isEmpty { Text("No events in this period.").foregroundStyle(.secondary) }
+                ForEach(visible) { event in
+                    Button { library.selection = event.cert } label: {
                         HStack {
-                            Text(cert.name).bold()
+                            Text(event.label).foregroundStyle(event.tint)
+                            Text(event.cert.name).bold()
                             Spacer()
-                            Text(cert.expiry!.formatted(date: .abbreviated, time: .shortened))
+                            Text(event.date.formatted(date: .abbreviated, time: .shortened))
                             Image(systemName: "chevron.right")
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)

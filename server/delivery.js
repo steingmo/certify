@@ -345,23 +345,25 @@ function monitor(address, expected) {
   });
 }
 
-async function alert(auto, message, test = false) {
-  auto.notify(message);
+async function alert(auto, message, test = false, channel = '') {
+  if (channel && (!test || !['teams','slack'].includes(channel))) throw new Error('Choose Slack or Teams.');
+  if (!channel) auto.notify(message);
   const settings = auto.keychainGet('notifications');
   if (!settings) {
     if (test) throw new Error('Save notification settings first.');
     return;
   }
+  if (channel && !settings[channel]) throw new Error('Save the ' + channel + ' webhook first.');
   const errors = [];
   for (const key of ['slack', 'teams', 'webhook']) {
-    if (!settings[key]) continue;
+    if (!settings[key] || (channel && channel !== key)) continue;
     try {
       const response = await fetch(settings[key], { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: message }) });
       if (!response.ok) errors.push(key + ' HTTP ' + response.status);
     } catch { errors.push(key + ' delivery failed'); }
   }
-  if (settings.smtp) {
+  if (settings.smtp && !channel) {
     try {
       const { smtp, user, password, to } = settings;
       const { host, port } = endpoint(smtp.includes(':') ? smtp : smtp + ':587');

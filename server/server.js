@@ -334,9 +334,9 @@ function serializeCertificates(providers = auto.listProviders()) {
     const info = auto.certificateInfo(c);
     return {
       ...c,
-      destinations: auto.destinations(c),
+      destinations: auto.destinations(c).map(d=>({...d, advice:require('./operations').advice(d.error)})),
       outDir: auto.directory(c),
-      ...(() => { const plan = auto.renewal.renewAt(c, info); return { renewAt: plan?.at || null, renewSource: plan?.source || null }; })(),
+      ...(() => { const plan = auto.renewal.renewAt(c, info); return { calendar: require("./operations").calendar(auto,c,info,plan), renewAt: plan?.at || null, renewSource: plan?.source || null }; })(),
       renewalWindow: c.ari?.start && info && c.ari.fingerprint === info.fingerprint ? { start: c.ari.start, end: c.ari.end, explanationURL: c.ari.explanationURL || '' } : null,
       adcsLogin: c.ca === 'adcs' ? !!(c.adcs && c.autoRenew) : undefined,
       guidance: c.revoked ? 'Remove the revoked entry after replacing it.' :

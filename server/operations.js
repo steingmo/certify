@@ -206,3 +206,70 @@ module.exports = { health, sites, background, archive, versions, rollback, check
     });
   }
 };
+
+// Show the previous certificate only when it matches the deployment record.
+function comparison(auto, cert, leaf, rows) {
+  const describe = require('./files').describe;
+  const current = describe(leaf);
+  const known = new Map([[current.fingerprint, current]]);
+  for (const d of rows) if (d.deployedInfo?.fingerprint && d.deployedInfo.fingerprint === d.fingerprint) known.set(d.fingerprint,d.deployedInfo);
+  const missing = new Set(rows.map(d=>d.fingerprint).filter(f=>f && !known.has(f)));
+  const base = path.join(auto.directory(cert), '.backups');
+  if (missing.size && fs.existsSync(base)) {
+    for (const name of fs.readdirSync(base).sort().reverse().slice(0,20)) {
+      if (!/^[\dT.Za-f-]+$/.test(name)) continue;
+      try {
+        const previous = describe(new crypto.X509Certificate(fs.readFileSync(path.join(base,name,'cert.pem'))));
+        if (missing.delete(previous.fingerprint)) known.set(previous.fingerprint,previous);
+        if (!missing.size) break;
+      } catch { /* An incomplete backup isn't evidence of what was deployed. */ }
+    }
+  }
+  return d => {
+    const old = known.get(d.fingerprint);
+    const fields = [['DNS names','names'],['Expires','validUntil'],['Issuer','issuer'],['Key type','algorithm'],['SHA-256','fingerprint']];
+    return fields.map(([label,key])=>({label, before:old?.[key] || (key==='fingerprint' && d.fingerprint) || '', after:current[key], changed:!!old && old[key]!==current[key]}));
+  };
+}
+
+function advice(error) {
+  if (!error) return '';
+  for (const [pattern,tip] of [
+    [/rollback needs attention/i,'Check the live service and restore the previous files before retrying.'],
+    [/previous files restored/i,'Check the service logs and verify the restored certificate before retrying.'],
+    [/host key verification/i,'Confirm the SSH host fingerprint with the server administrator and check your known hosts.'],
+    [/sudo|password is required/i,'Check the deployment account’s non-interactive permissions for the listed commands.'],
+    [/keytool|keystore/i,'Check Java on the SSH path, the keystore alias and the saved password.'],
+    [/permission denied/i,'Test the SSH login, then check write access to the target directory.'],
+    [/health check|HTTP 5/i,'Open the health path directly and check that it returns HTTP 2xx without a redirect or sign-in.'],
+    [/different certificate|does not cover/i,'Check the TLS hostname, load balancer and certificate binding.'],
+    [/timed out|refused|unreachable|resolve|ENOTFOUND/i,'Check DNS, VPN connectivity, the service port and server availability.'],
+    [/password|credential|login|401|403/i,'Update the saved login and run Test connection.']
+  ]) if (pattern.test(error)) return tip;
+  return 'Open Deployments, review the target and run a rehearsal before retrying.';
+}
+
+function calendar(auto, cert, info, plan) {
+  const events = [];
+  const add = (at,label) => { if (at && Number.isFinite(+new Date(at))) events.push({at:new Date(at).toISOString(),label}); };
+  add(info?.notAfter,'Expires');
+  if (!cert.revoked && cert.autoRenew) add(cert.renewRetry?.at || plan?.at,cert.renewRetry?.at?'Retry renewal':'Renew');
+  if (!cert.revoked && !cert.policy?.paused) {
+    const now = new Date();
+    for (const d of auto.destinations(cert)) {
+      const task = d.retry;
+      if (!task?.at || task.fingerprint !== info?.fingerprint) continue;
+      const date = new Date(Math.max(+now,Date.parse(task.at)));
+      if (!auto.allowed(cert.policy,date)) {
+        const [hour,minute] = cert.policy.start.split(':').map(Number);
+        const before = +date;
+        date.setHours(hour,minute,0,0);
+        if (+date < before) date.setDate(date.getDate()+1);
+      }
+      add(date,(task.queued?'Deploy':'Retry')+' · '+(d.host || d.kind));
+    }
+  }
+  return events;
+}
+
+Object.assign(module.exports,{comparison,advice,calendar});

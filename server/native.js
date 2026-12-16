@@ -84,7 +84,7 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
   });
 
   app.post('/api/notifications', async (req, res) => {
-    if (req.body.test) await delivery.alert(auto, 'Certify test notification', true);
+    if (req.body.test) await delivery.alert(auto, 'Certify test notification', true, req.body.channel);
     else if (req.body.clear) auto.keychainDelete('notifications');
     else {
       const fields = Object.fromEntries(Object.entries(req.body).filter(([k, v]) => ['slack', 'teams', 'webhook', 'smtp', 'user', 'password', 'to'].includes(k) && v));
@@ -141,7 +141,9 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
         case 'rollback': ops.rollback(auto, cert, input); break;
         case 'replacement': return res.json(files.replaceImported(auto, cert, input));
         case 'preflight': {
-          const message = await delivery.preflight(cert, input, auto);
+          let message;
+          try { message = await delivery.preflight(cert, input, auto); }
+          catch (error) { throw new Error(error.message + ' ' + ops.advice(error.message)); }
           auto.record(id, 'Connection test', null, {}, message);
           return res.json({ message });
         }

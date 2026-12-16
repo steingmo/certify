@@ -1,6 +1,6 @@
 import SwiftUI
 
-private func timestamp(_ value: String) -> String {
+func timestamp(_ value: String) -> String {
     ISO8601DateFormatter.withMilliseconds.date(from: value)?.formatted(date: .abbreviated, time: .shortened) ?? "No run recorded"
 }
 
