@@ -3,14 +3,14 @@
   <channel>
     <title>Certify</title>
     <item>
-      <title>Version 3.3.0</title>
-      <pubDate>Sun, 13 Dec 2026 22:52:41 +0000</pubDate>
-      <sparkle:version>3.3.0</sparkle:version>
-      <sparkle:shortVersionString>3.3.0</sparkle:shortVersionString>
+      <title>Version 3.4.0</title>
+      <pubDate>Wed, 16 Dec 2026 17:33:35 +0000</pubDate>
+      <sparkle:version>3.4.0</sparkle:version>
+      <sparkle:shortVersionString>3.4.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
       <enclosure
-        url="https://github.com/steingmo/certify/releases/download/macos-3.3.0/Certify.zip"
-        sparkle:edSignature="wd7t/GEW2upUpfR2pkIzVN0qoBIr5N1s0P/ZZfQ/gnPi76HDrvAZ42fM2fVNKZO5qfkHLt7VOO7tlZWcPxr+CQ==" length="97957131"
+        url="https://github.com/steingmo/certify/releases/download/macos-3.4.0/Certify.zip"
+        sparkle:edSignature="AIx/fCqyutrf22cGaAEg2JHHS4fc5lok5lo04u227xM7IcfApXKofsYfSC24gruJP5TsvV+FD3ElVWwrglAjDQ==" length="98129586"
         type="application/octet-stream"/>
     </item>
   </channel>
