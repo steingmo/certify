@@ -78,8 +78,10 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   runs once a day, a reached ARI moment or a due retry on any run.
   `syncScheduler()` (called on server start and when certificates
   change) installs
-  `~/Library/LaunchAgents/com.steingrimosa.certify.renew.plist` — daily
-  03:17 + RunAtLoad, pointing at `process.execPath` and this `server.js` —
+  `~/Library/LaunchAgents/com.steingrimosa.certify.renew.plist` — every
+  15 minutes (`StartInterval` 900), at the daily check time from Settings
+  (`StartCalendarInterval`, default 03:17) and at load, pointing at
+  `process.execPath` and this `server.js` —
   while renewal, monitoring or warnings are enabled, and leaves an unchanged,
   loaded agent alone so an in-flight renewal isn't killed.
 - `renewal.js` (4.3): ARI (RFC 9773) — `certIdentifier()` builds the
