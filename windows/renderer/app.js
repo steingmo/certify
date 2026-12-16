@@ -860,7 +860,8 @@ function renderCertModal() {
 function renderRequest(root) {
   root.innerHTML = `
     <div class="card" ${state.pendingOrder ? 'hidden' : ''}>
-      <h2><span class="step">1</span>Certificate details</h2>
+      <div class="flex-row"><h2><span class="step">1</span>Certificate details</h2>
+        <div class="spacer"></div><button class="btn" id="req-csr">Create CSR…</button></div>
       <div class="field"><label>Domains (one per line)</label><textarea id="req-domains" placeholder="example.com&#10;*.example.com"></textarea></div>
       <div class="grid-2">
         <div class="field"><label>Certificate authority</label><select id="req-ca"><option value="letsencrypt">Let's Encrypt</option><option value="zerossl">ZeroSSL</option></select></div>
@@ -901,6 +902,11 @@ function renderRequest(root) {
     ` : ''}
   `;
 
+  document.getElementById('req-csr').onclick=()=>{
+    state.csrNames=document.getElementById('req-domains').value;
+    state.tool='csr'; state.toolOutput=null;
+    navigate('tools');
+  };
   const updateCa = () => {
     const ca = document.getElementById('req-ca').value;
     const envEl = document.getElementById('req-env');
@@ -1662,8 +1668,63 @@ function renderActivity(root) {
 }
 
 /* ----------------------------------------------------------- Tools */
+function drawCSR(root) {
+  const form = root.querySelector('#tool-fields');
+  const output = state.toolOutput;
+  if (output?.request) {
+    form.innerHTML = `<h2>Request created and signature verified</h2>
+      <p>Send only the CSR to your certificate authority. Keep the private key for importing the signed certificate.</p>
+      <dl class="pair"><dt>CSR</dt><dd>${esc(output.output)}</dd>
+        <dt>${output.encrypted?'Encrypted':'Unencrypted'} key</dt><dd>${esc(output.keyFile)}</dd></dl>
+      <div class="flex-row"><button class="btn btn-primary" id="csr-copy">Copy CSR</button>
+        <button class="btn" id="csr-show">Show in folder</button><button class="btn" id="csr-new">New request</button></div>
+      <pre style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:text">${esc(output.request)}</pre>`;
+    form.querySelector('#csr-copy').onclick = async () => {
+      try { await window.certify.copyCSR(output.request); state.notice='CSR copied.'; renderFeedback(); }
+      catch (err) { showError(err); }
+    };
+    form.querySelector('#csr-show').onclick = () => window.certify.showFile(output.output);
+    form.querySelector('#csr-new').onclick = () => {state.toolOutput=null; state.notice=''; render();};
+    return;
+  }
+  const field = (id,label,hint,type='text') => `<div class="field"><label>${label}</label><input type="${type}" id="csr-${id}" placeholder="${hint}"></div>`;
+  form.innerHTML = `<h2>Certificate signing request</h2>
+    ${field('commonName','Common name','www.example.com or *.example.com')}
+    <div class="field"><label>Alternative names</label><textarea id="csr-domains" placeholder="Optional DNS names or IP addresses, one per line"></textarea></div>
+    <p class="hint">The common name is included automatically.</p>
+    <h3>Organization details · optional</h3>
+    <div class="grid-2">${field('organization','Organization','Registered company name')}${field('department','Department','IT')}
+    ${field('city','City','Tórshavn')}${field('state','State or province','Streymoy')}
+    ${field('country','Country code','FO')}
+    <div class="field"><label>RSA key size</label><select id="csr-keySize"><option>2048</option><option>3072</option><option>4096</option></select></div>
+    ${field('keyPassword','Key password','Optional · at least 8 characters','password')}
+    ${field('confirm','Confirm password','Repeat key password','password')}</div>
+    <p class="hint">The .csr.key file is saved beside the request. Without a password it is unencrypted. Keep it private.</p>
+    <button class="btn btn-primary" id="t-run">Create CSR…</button>`;
+  const names=(state.csrNames || '').split(/[\s,;]+/).filter(Boolean);
+  state.csrNames='';
+  const control = name => form.querySelector('#csr-'+name);
+  control('commonName').value=names.shift() || '';
+  control('domains').value=names.join('\n');
+  enhanceFields(form);
+  form.querySelector('#t-run').onclick=async()=>{
+    const data={action:'csr',keySize:Number(control('keySize').value)};
+    for(const key of ['commonName','domains','organization','department','city','state','country','keyPassword']) data[key]=control(key).value;
+    if (!data.commonName.trim()) return showError(new Error('Enter a common name.'));
+    if (data.keyPassword!==control('confirm').value) return showError(new Error('Passwords must match.'));
+    const file=await window.certify.saveFile('certificate.csr');
+    if (!file) return;
+    data.output=/\.csr$/i.test(file)?file:file+'.csr';
+    await perform('Creating signing request…',async()=>{
+      const result=await api('tools',data);
+      if (state.tool==='csr') state.toolOutput=result;
+      state.notice=result.message;
+    });
+  };
+}
+
 function renderTools(root) {
-  const actions = { inspect: 'Inspect certificate', import: 'Import certificate', convert: 'Convert certificate', csr: 'Generate CSR', tls: 'Check live TLS' };
+  const actions = { inspect: 'Inspect certificate', import: 'Import certificate', convert: 'Convert certificate', csr: 'Create CSR', tls: 'Check live TLS' };
   root.innerHTML = `<section class="card">
     <div class="field"><label>Tool</label><select id="t-action">${Object.entries(actions).map(([id, name]) =>
       `<option value="${id}" ${state.tool === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
@@ -1671,12 +1732,13 @@ function renderTools(root) {
   const select = root.querySelector('#t-action');
   function draw() {
     const action = select.value;
+    root.querySelector('#tool-result').replaceChildren();
+    if (action === 'csr') return drawCSR(root);
     const pick = (id, label, placeholder) => `<div class="field"><label>${label}</label>
       <div class="field-row"><input id="${id}" type="text" placeholder="${placeholder}"><button class="btn" data-pick="${id}">${icon('folder-open',16)}Browse…</button></div></div>`;
     const secret = (id, label, hint) => `<div class="field"><label>${label}</label><input id="${id}" type="password" placeholder="${hint}"></div>`;
     root.querySelector('#tool-fields').innerHTML = `
       ${action === 'tls' ? '<div class="field"><label>Server address</label><input type="text" id="t-host" placeholder="example.com:443"></div>'
-      : action === 'csr' ? '<div class="field"><label>DNS names</label><textarea id="t-domains" placeholder="example.com, *.example.com"></textarea></div>'
       : `${pick('t-file', 'Certificate file', 'Select a PFX, P12, PEM or DER file')}
          ${secret('t-pass', 'File password (if encrypted)', 'Enter the password for this file')}
          <details><summary>Use a separate private key</summary>${pick('t-key', 'PEM private key', 'Select a matching key file')}</details>`}
@@ -1684,7 +1746,7 @@ function renderTools(root) {
       ${action === 'convert' ? `<div class="field"><label>Save as</label><select id="t-format">
         <option value="pem">PEM certificate chain</option><option value="pfx">PFX with private key</option><option value="der">DER certificate</option><option value="cer">CER certificate</option>
       </select></div><div id="export-pass" hidden>${secret('t-export','New PFX password','Protect the exported file')}</div>` : ''}
-      <button class="btn btn-primary" id="t-run">${actions[action]}${['convert','csr'].includes(action) ? '…' : ''}</button>`;
+      <button class="btn btn-primary" id="t-run">${actions[action]}${action === 'convert' ? '…' : ''}</button>`;
     root.querySelectorAll('[data-pick]').forEach(b => {
       b.onclick = async () => {
         const file = await window.certify.chooseFile(false);
@@ -1697,9 +1759,9 @@ function renderTools(root) {
     const value = id => root.querySelector('#t-' + id)?.value || '';
     root.querySelector('#t-run').onclick = async () => {
       const operation = format?.value || action;
-      const data = { action: operation, host: value('host').trim(), domains: value('domains'), file: value('file').trim(),
+      const data = { action: operation, host: value('host').trim(), file: value('file').trim(),
         keyFile: value('key').trim(), password: value('pass'), exportPassword: operation === 'pfx' ? value('export') : '' };
-      if (['convert','csr'].includes(action)) {
+      if (action === 'convert') {
         data.output = await window.certify.saveFile('certificate.' + operation);
         if (!data.output) return;
       }

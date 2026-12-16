@@ -34,3 +34,28 @@ test('import a password-protected PFX into an empty Windows inventory', async t 
   assert.deepEqual(saved.domains, ['example.org']);
   assert.equal(auto.certificateInfo(saved).fingerprint, details.fingerprint);
 });
+
+test('a certificate issued from a CSR imports with the original encrypted key', async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'certify-csr-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const {utility}=require('./files');
+  const password='local-test-key';
+  const request=await utility({action:'csr',commonName:'example.org',domains:'*.example.org',keyPassword:password,output:path.join(root,'example.csr')});
+  const csr=forge.pki.certificationRequestFromPem(request.request);
+  assert(csr.verify());
+  const issued=forge.pki.createCertificate();
+  issued.publicKey=csr.publicKey;
+  issued.serialNumber='02';
+  issued.validity.notAfter=new Date(Date.now()+86400000);
+  issued.setSubject(csr.subject.attributes);
+  issued.setIssuer([{shortName:'CN',value:'Test issuer'}]);
+  issued.setExtensions(csr.getAttribute({name:'extensionRequest'}).extensions);
+  issued.sign(forge.pki.rsa.generateKeyPair(2048).privateKey,forge.md.sha256.create());
+  const file=path.join(root,'issued.crt');
+  fs.writeFileSync(file,forge.pki.certificateToPem(issued));
+  let imported;
+  const api={DATA_DIR:root,sanitizeFolderName:()=> 'example.org',addCertificate:c=>{imported=c;}};
+  await utility({action:'import',file,keyFile:request.keyFile,password},api);
+  assert.deepEqual(imported.domains,['example.org','*.example.org']);
+  assert(fs.existsSync(path.join(imported.folder,'example.org','privkey.pem')));
+});

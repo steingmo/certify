@@ -1363,3 +1363,37 @@ test('test messages use only the selected saved webhook', async t=>{
   await delivery.alert(api,'trial',true,'slack');
   assert.equal(requests.at(-1),'https://slack.example');
 });
+
+test('CSR includes the subject and unique SANs, with a matching encrypted key kept off the API',async()=>{
+  const output=path.join(root,'company.csr');
+  const data={action:'csr',output,commonName:'*.Example.org',domains:'www.example.org,*.example.org\n192.0.2.2 2001:db8::1',
+    country:'fo',organization:'Føroyar',city:'Tórshavn',state:'Streymoy',department:'IT',keySize:3072,keyPassword:'test-only-secret'};
+  const result=await utility(data,auto);
+  const openssl=(...args)=>execFileSync('/usr/bin/openssl',['req','-in',output,'-noout',...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']});
+  const text=openssl('-verify','-text');
+  assert.match(text,/DNS:\*\.example.org, DNS:www.example.org, IP Address:192.0.2.2, IP Address:2001:DB8/i);
+  assert.equal(text.match(/DNS:\*\.example.org/g).length,1);
+  const subject=openssl('-subject','-nameopt','RFC2253,utf8,-esc_msb');
+  for (const item of ['Føroyar','Tórshavn','Streymoy','IT','FO']) assert(subject.includes(item),subject);
+  const secret=fs.readFileSync(result.keyFile);
+  const key=crypto.createPrivateKey({key:secret,passphrase:data.keyPassword});
+  assert.equal(key.asymmetricKeyDetails.modulusLength,3072);
+  assert.throws(()=>crypto.createPrivateKey(secret));
+  assert(crypto.createPublicKey(key).equals(crypto.createPublicKey(openssl('-pubkey'))));
+  assert.equal(result.request,fs.readFileSync(output,'utf8'));
+  assert(!JSON.stringify(result).includes('PRIVATE KEY'));
+  assert(!JSON.stringify(result).includes(data.keyPassword));
+  await assert.rejects(utility(data,auto),/already exists/);
+  assert.deepEqual(fs.readFileSync(result.keyFile),secret);
+});
+
+test('invalid CSR options and existing requests leave no key behind',async()=>{
+  const output=path.join(root,'existing.csr');
+  const input={action:'csr',output,commonName:'www.example.org'};
+  for(const fields of [{commonName:''},{domains:'https://example.org'},{country:'XYZ'},{keySize:1024},{keyPassword:'short'},{domains:'*.bad-.org'}])
+    await assert.rejects(utility({...input,...fields},auto));
+  fs.writeFileSync(output,'existing');
+  await assert.rejects(utility(input,auto),/already exists/);
+  assert.equal(fs.readFileSync(output,'utf8'),'existing');
+  assert(!fs.existsSync(output+'.key'));
+});

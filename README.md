@@ -26,6 +26,20 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
+## Create a certificate signing request
+
+Choose **New certificate → Create CSR** or **Certificate tools → Create CSR**.
+Enter the common name, any additional DNS names or IP addresses, and the
+organization details your issuer requires. Choose an RSA key size and an
+optional key password. Save to a new name, for example `example.csr`.
+
+Submit only the `.csr` file or use **Copy CSR**. Keep the adjacent
+`.csr.key` private. Without a password this file is unencrypted. When your
+issuer returns a certificate with a DNS alternative name, import the signed
+certificate and matching key under **Certificate tools**. Enter the key
+password if you set one. Certify stores its imported key copy unencrypted
+in the local certificate folder.
+
 ## Certify 4.4 and 4.5
 
 On macOS and Windows, open **Deployments** and select a certificate. Use the

@@ -64,6 +64,13 @@ struct RequestView: View {
         Form {
             if order.isEmpty {
                 Section {
+                    HStack {
+                        Text("Ordering from DigiCert or another certificate authority?")
+                        Spacer()
+                        Button("Create CSR…") { library.csrNames = domains; library.page = .tools }
+                    }
+                }
+                Section {
                     FormInput("Domains", text: $domains, hint: "example.com\n*.example.com", multiline: true)
                     Text("Enter one domain per line. The first names the output folder.").foregroundStyle(.secondary)
                     Picker("Certificate authority", selection: $ca) {

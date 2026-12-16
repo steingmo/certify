@@ -2,7 +2,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const acme = require('acme-client');
 
 function atomic(file, data, mode = 0o600) {
   const tmp = file + '.' + crypto.randomUUID();
@@ -95,16 +94,69 @@ function describe(c) {
     validFrom: c.validFrom, validUntil: c.validTo, fingerprint: c.fingerprint256, algorithm: c.publicKey.asymmetricKeyType };
 }
 
-async function utility(input, auto) {
-  const { action, output, domains, exportPassword } = input;
-  if (action === 'csr') {
-    const names = domains.split(/[\s,]+/).filter(Boolean);
-    if (!names.length || names.some(n => !/^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/i.test(n))) throw new Error('Enter DNS names separated by commas.');
-    const [key, csr] = await acme.crypto.createCsr({ commonName: names[0], altNames: names }, await acme.crypto.createPrivateRsaKey(2048));
-    fs.writeFileSync(output + '.key', key, { flag: 'wx', mode: 0o600 });
-    atomic(output, csr);
-    return { message: 'Saved CSR and private key at ' + output + ' and ' + output + '.key' };
+// Only the public request and file paths may cross the desktop API.
+async function createRequest(input) {
+  const forge = require('node-forge');
+  const { isIP } = require('node:net');
+  const { output, keySize = 2048, keyPassword = '' } = input;
+  if (!path.isAbsolute(output || '') || !/\.csr$/i.test(output)) throw new Error('Choose a file ending in .csr.');
+  if (![2048,3072,4096].includes(keySize)) throw new Error('Choose an RSA key size.');
+  if (typeof keyPassword !== 'string' || (keyPassword && (keyPassword.length < 8 || Buffer.byteLength(keyPassword)>1024))) {
+    throw new Error('Use at least eight characters for the key password or leave it blank.');
   }
+  const names = (input.domains || '').split(/[\s,;]+/).filter(Boolean);
+  const cn = (input.commonName ?? names.shift() ?? '').trim().toLowerCase();
+  if (!cn || cn.length > 64) throw new Error('Enter a common name of up to 64 characters.');
+  const unique = new Set([cn,...names.map(name=>name.toLowerCase())]);
+  const altNames = [...unique].map(value=>{
+    if (isIP(value) && !value.includes('%')) return {type:7,ip:value};
+    const labels = value.replace(/^\*\./,'').split('.');
+    if (value.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1)) ||
+        !labels.every(l=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) {
+      throw new Error('Check the hostname or IP address “'+value.slice(0,80)+'”. Use a DNS name without a URL or port.');
+    }
+    return {type:2,value};
+  });
+  const subject = [{shortName:'CN',value:cn}];
+  for (const [field,shortName,limit] of [['organization','O',64],['department','OU',64],['city','L',128],['state','ST',128],['country','C',2]]) {
+    let value = (input[field] || '').trim();
+    if (!value) continue;
+    if (field==='country') {
+      if (!/^[a-z]{2}$/i.test(value)) throw new Error('Use a two-letter country code, for example FO.');
+      value=value.toUpperCase();
+    }
+    if (/[\x00-\x1f\x7f]/.test(value) || [...value].length>limit) throw new Error('Check the '+field+' field. Maximum '+limit+' characters.');
+    subject.push({shortName,value,valueTagClass:field==='country'?forge.asn1.Type.PRINTABLESTRING:forge.asn1.Type.UTF8});
+  }
+  const keyFile = output + '.key';
+  if (fs.existsSync(output) || fs.existsSync(keyFile)) throw new Error('The request or its private key already exists. Choose a new file name.');
+  const {privateKey,publicKey} = await require('node:util').promisify(crypto.generateKeyPair)('rsa',{modulusLength:keySize});
+  const csr = forge.pki.createCertificationRequest();
+  csr.publicKey = forge.pki.publicKeyFromPem(publicKey.export({type:'spki',format:'pem'}));
+  csr.setSubject(subject);
+  csr.setAttributes([{name:'extensionRequest',extensions:[{name:'subjectAltName',altNames}]}]);
+  csr.sign(forge.pki.privateKeyFromPem(privateKey.export({type:'pkcs1',format:'pem'})),forge.md.sha256.create());
+  const request = forge.pki.certificationRequestToPem(csr);
+  if (!forge.pki.certificationRequestFromPem(request).verify()) throw new Error('CSR signature verification failed.');
+  const key = privateKey.export({type:'pkcs8',format:'pem',...(keyPassword ? {cipher:'aes-256-cbc',passphrase:keyPassword} : {})});
+  // Exclusive creation prevents overwriting another request or its matching key.
+  const created = [];
+  try {
+    for (const [file,content] of [[keyFile,key],[output,request]]) {
+      const fd = fs.openSync(file,'wx',0o600);
+      created.push(file);
+      try { fs.writeFileSync(fd,content); } finally { fs.closeSync(fd); }
+    }
+  } catch (err) {
+    for (const file of created) fs.rmSync(file,{force:true});
+    throw err;
+  }
+  return {message:'CSR saved. Send only the .csr file to your certificate authority.',request,output,keyFile,encrypted:!!keyPassword};
+}
+
+async function utility(input, auto) {
+  const { action, output, exportPassword } = input;
+  if (action === 'csr') return createRequest(input);
   const { certs, privateKey } = readBundle(input);
   const leaf = certs[0];
   const match = privateKey && leaf.checkPrivateKey(privateKey);

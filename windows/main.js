@@ -282,6 +282,13 @@ ipcMain.handle('certify:write-text', async (_e, { filePath, content }) => {
   return true;
 });
 
+ipcMain.handle('certify:copy-csr', (_event, request) => {
+  if (typeof request !== 'string' || !/^-----BEGIN CERTIFICATE REQUEST-----[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE REQUEST-----\s*$/.test(request)) {
+    throw new Error('Invalid signing request.');
+  }
+  require('electron').clipboard.writeText(request);
+});
+
 ipcMain.handle('certify:show-file', (_e, targetPath) => {
   if (targetPath) shell.showItemInFolder(targetPath);
 });

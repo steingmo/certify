@@ -11,11 +11,11 @@ struct ToolsView: View {
     @State private var password = ""
     @State private var exportPassword = ""
     @State private var includeKey = false
-    @State private var domains = ""
+    @State private var csrNames = ""
     @State private var host = ""
     @State private var output: JSON = [:]
     let choices = ["replace": "Replace existing certificate", "inspect": "Inspect and verify", "import": "Import to dashboard", "pem": "Export PEM",
-                   "pfx": "Export Windows PFX", "der": "Export DER", "cer": "Export CER", "csr": "Generate CSR", "tls": "Check remote TLS"]
+                   "pfx": "Export Windows PFX", "der": "Export DER", "cer": "Export CER", "csr": "Create CSR", "tls": "Check remote TLS"]
     func run() {
         var path = ""
         if !["inspect", "tls", "import"].contains(action) {
@@ -27,7 +27,7 @@ struct ToolsView: View {
         library.perform("Processing…") {
             let result = try await library.api("tools", ["action": action, "file": file, "keyFile": key,
                 "password": password, "exportPassword": exportPassword, "includeKey": includeKey,
-                "domains": domains, "host": host, "output": path])
+                "host": host, "output": path])
             output = result
             if action != "inspect" { password = "" }
             exportPassword = ""
@@ -51,7 +51,7 @@ struct ToolsView: View {
                         }
                     }
                 } else if action == "tls" { FormInput("Server", text: $host, hint: "www.example.com:443") }
-                else if action == "csr" { FormInput("DNS names", text: $domains, hint: "example.com, *.example.com") }
+                else if action == "csr" { CSRForm(names: csrNames).id(csrNames) }
                 else {
                     if action == "import" {
                         Label("Choose a file or drop it here. Include its matching private key if you plan to deploy it.", systemImage: "square.and.arrow.down")
@@ -70,9 +70,9 @@ struct ToolsView: View {
                     if action == "pem" { Toggle("Include unencrypted private key", isOn: $includeKey) }
                     if action == "import" { Text("Copies the certificate and any supplied key to Application Support. Imported keys are stored unencrypted with owner-only permissions.") }
                 }
-                if action != "replace" { HStack {
+                if action != "replace" && action != "csr" { HStack {
                     Button(choices[action]!) { run() }.buttonStyle(.borderedProminent)
-                        .disabled(action == "tls" ? host.isEmpty : action == "csr" ? domains.isEmpty : file.isEmpty)
+                        .disabled(action == "tls" ? host.isEmpty : file.isEmpty)
                     if action == "inspect" && !file.isEmpty {
                         Button("Import to dashboard…") { action = "import" }
                     }
@@ -95,7 +95,11 @@ struct ToolsView: View {
             }
         }.formStyle(.grouped)
         .onAppear {
-            if let source = library.importSource {
+            if let names = library.csrNames {
+                csrNames = names
+                action = "csr"
+                library.csrNames = nil
+            } else if let source = library.importSource {
                 returnToDeployments = source == .deployments
                 action = "import"
                 library.importSource = nil
@@ -105,7 +109,7 @@ struct ToolsView: View {
         .onChange(of: key) { _ in output = [:] }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first, first.isFileURL else { return false }
-            if action == "replace" { return false }
+            if action == "replace" || action == "csr" { return false }
             if action != "import" { action = "inspect" }
             file = first.path; key = ""; password = ""; output = [:]
             if action == "inspect", !["pfx", "p12"].contains(first.pathExtension.lowercased()) { run() }
@@ -159,6 +163,83 @@ struct NotificationsView: View {
         }.formStyle(.grouped)
         .confirmationDialog("Clear all external notification settings?", isPresented: $clear) {
             Button("Clear", role: .destructive) { send(["clear": true], "Destinations cleared.") }
+        }
+    }
+}
+
+private struct CSRForm: View {
+    @EnvironmentObject var library: Library
+    @State private var fields: [String:String]
+    @State private var bits = 2048
+    @State private var password = ""
+    @State private var confirm = ""
+    @State private var result: JSON = [:]
+
+    init(names: String) {
+        let parts = names.split { $0.isWhitespace || $0 == "," || $0 == ";" }
+        _fields = State(initialValue: ["commonName": parts.first.map(String.init) ?? "",
+                                       "domains": parts.dropFirst().joined(separator: "\n")])
+    }
+
+    private func save() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "csr") ?? .data]
+        panel.nameFieldStringValue = "certificate.csr"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var body: JSON = fields
+        body["action"] = "csr"
+        body["output"] = url.path
+        body["keySize"] = bits
+        body["keyPassword"] = password
+        library.perform("Creating signing request…") {
+            result = try await library.api("tools", body)
+            password = ""
+            confirm = ""
+        }
+    }
+
+    var body: some View {
+        if result.isEmpty {
+            Text("Certificate signing request").font(.headline)
+            FormInput("Common name", text: $fields.field("commonName"), hint: "www.example.com or *.example.com")
+            FormInput("Alternative names", text: $fields.field("domains"), hint: "Optional DNS names or IP addresses, one per line", multiline: true)
+            Text("The common name is included automatically.").foregroundStyle(.secondary)
+            Group {
+                Text("Organization details · optional").font(.headline)
+                FormInput("Organization", text: $fields.field("organization"), hint: "Registered company name")
+                FormInput("Department", text: $fields.field("department"), hint: "IT")
+                FormInput("City", text: $fields.field("city"), hint: "Tórshavn")
+                FormInput("State or province", text: $fields.field("state"), hint: "Streymoy")
+                FormInput("Country code", text: $fields.field("country"), hint: "FO")
+            }
+            Group {
+                Picker("RSA key size", selection: $bits) {
+                    ForEach([2048,3072,4096], id: \.self) { size in Text(String(size) + " bits").tag(size) }
+                }
+                FormInput("Key password", text: $password, hint: "Optional · at least 8 characters", secure: true)
+                if !password.isEmpty {
+                    FormInput("Confirm password", text: $confirm, hint: "Repeat key password", secure: true)
+                    if password != confirm { Text("Passwords must match.").foregroundStyle(.orange) }
+                }
+                Text("The .csr.key file is saved beside the request. Without a password it is unencrypted. Keep it private.").foregroundStyle(.secondary)
+                Button("Create CSR…") { save() }.buttonStyle(.borderedProminent)
+                    .disabled(fields["commonName", default:""].isEmpty || (!password.isEmpty && confirm != password))
+            }
+        } else {
+            Label("Request created and signature verified", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+            Text("Send only the CSR to your certificate authority. Keep the key for importing the signed certificate.")
+            Text(result.string("output")).textSelection(.enabled)
+            Text((result.flag("encrypted") ? "Encrypted key · " : "Unencrypted key · ") + result.string("keyFile")).textSelection(.enabled)
+            HStack {
+                Button("Copy CSR") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(result.string("request"), forType: .string)
+                    library.notice = "CSR copied."
+                }.buttonStyle(.borderedProminent)
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.string("output"))]) }
+                Button("New request") { result = [:] }
+            }
+            Text(result.string("request")).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
         }
     }
 }

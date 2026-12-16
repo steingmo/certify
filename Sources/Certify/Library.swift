@@ -96,6 +96,7 @@ final class Library: ObservableObject {
     @Published var progress = ""
     @Published var error: String?
     @Published var notice = ""
+    var csrNames: String?
     var importSource: Page?
     func showImport() {
         importSource = page

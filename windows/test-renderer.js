@@ -19,8 +19,11 @@ test('Windows inventory, import, requests and navigation', async t => {
     window.certify = {
       getConfig: async () => ({ version: 'test' }), setTraySummary() {}, onProgress() {},
       chooseFile: async () => 'test.pfx',
+      saveFile: async () => 'company.csr',
+      copyCSR: async request => { window.copiedRequest=request; },
       request: async (route, body) => {
         window.calls = [...(window.calls || []), [route, body]];
+        if (route==='tools' && body.action==='csr') return {data:{message:'Saved',request:'PUBLIC REQUEST',output:body.output,keyFile:body.output+'.key',encrypted:true}};
         if (route.startsWith('acme-profiles')) return { data: { profiles: [{ name: 'classic' }, { name: 'shortlived' }] } };
         if (route.endsWith('/preview')) {
           const cert = data.certificates.find(c => route.includes('/' + c.id + '/'));
@@ -48,6 +51,22 @@ test('Windows inventory, import, requests and navigation', async t => {
   const click = selector => page.locator(selector).click();
   await page.waitForSelector('#first-import');
   if (process.env.UI_SHOTS) await page.screenshot({ path: path.join(process.env.UI_SHOTS, 'empty.png') });
+  await click('[data-page="request"]');
+  await page.fill('#req-domains','*.example.org\nexample.org');
+  await click('#req-csr');
+  assert.equal(await page.inputValue('#csr-commonName'),'*.example.org');
+  assert.equal(await page.inputValue('#csr-domains'),'example.org');
+  await page.fill('#csr-city','Tórshavn');
+  await page.selectOption('#csr-keySize','4096');
+  await page.fill('#csr-keyPassword','test-only');
+  await click('#t-run');
+  assert.match(await page.innerText('#feedback'),/Passwords must match/);
+  await page.fill('#csr-confirm','test-only');
+  await click('#t-run');
+  await click('#csr-copy');
+  await page.waitForFunction(()=>window.copiedRequest==='PUBLIC REQUEST');
+  assert.equal(await page.evaluate(()=>window.calls.find(([r,b])=>r==='tools' && b.action==='csr')[1].keySize),4096);
+  await click('[data-page="dashboard"]');
   await click('#first-import');
   assert.equal(await page.inputValue('#t-action'), 'import');
   await click('[data-pick="t-file"]');
