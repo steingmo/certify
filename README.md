@@ -26,6 +26,37 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
+## Certify 4.2
+
+Open **Deployments → Add destination** or save a reusable connection in
+**Servers → New server profile**. Use **Test connection** first. It checks
+access without uploading files. Write, reload and restart permissions require
+a deployment. Use a non-production target first. Add **Verify TLS at** to
+compare the certificate actually served with the one on disk. Saving a target
+on an automatically renewed certificate enables delivery on future renewals.
+
+| Destination | Prerequisites and target |
+| --- | --- |
+| Microsoft Exchange Server | Connect to an on-premises Exchange host through WinRM HTTPS. Select IIS, SMTP or both. Requires the management snap-in. Enabling SMTP may replace the default transport certificate. |
+| Remote Desktop Gateway | Connect to the RDS deployment's connection broker via WinRM HTTPS. The role is fixed to RDGateway. Other roles remain in the RDS destination. |
+| VMware vCenter | Enter the vCenter DNS name and SSO login. Replaces Machine SSL through the vSphere API. The issuer must already be trusted. Services can restart. |
+| Proxmox VE | Use a privileged SSH login on each node. Runs pvenode to replace the proxy certificate and restart pveproxy. |
+| HAProxy | Supply an existing combined PEM path. Requires the standard /etc/haproxy/haproxy.cfg configuration and noninteractive sudo for validation and systemd reload. |
+| Traefik | Choose a dedicated YAML path in a watched file-provider directory. Certify creates a sibling .certify directory with versioned PEM files. Traefik must have access to those exact paths. Remove unused older versions after verifying the new one. |
+| Docker | Enter container:host-directory for a directory bind mount with existing fullchain.pem and privkey.pem files. Certify replaces those files and restarts the container. |
+| Kubernetes | Specify a kubectl context and namespace/secret. Updates only tls.crt and tls.key in an existing kubernetes.io/tls Secret. Application reload behavior depends on the workload. |
+| Azure Application Gateway | Sign in to Azure CLI. Enter subscription GUID/resource group/gateway and an existing uploaded SSL certificate name. Requires RSA. Key Vault references are excluded. |
+| AWS Certificate Manager | Configure AWS CLI v2 and enter a profile plus an existing imported certificate ARN. The ARN determines the region. |
+| QNAP | Requires a QTS NAS with /etc/stunnel/stunnel.pem, uca.pem and the Qthttpd, thttpd and stunnel service scripts. Include an intermediate chain. Admin SSH access is required. |
+| Plesk for Linux | Enter domain/certificate name. Updates the existing entry using Plesk CLI over SSH. Keep it assigned to the site. |
+| cPanel | Use a cPanel user and API token over HTTPS. Port 2083 is the default. Set the target to a domain owned by the account. |
+| Custom REST API | Provide a trusted HTTPS host and path. GET tests access. PUT sends JSON with certificate, chain, fullchain and privateKey as PEM strings. Return HTTP 204 or HTTP 200 with a JSON success or ok flag set to true. Redirects are rejected. |
+
+SSH connections require trusted host keys and noninteractive authentication.
+Install local CLIs for the account running Certify and verify that scheduled
+jobs can access their configuration. Remote services receive private keys.
+Restrict destination and API permissions accordingly.
+
 ## Certify 4.0
 
 Open **Team & fleet** on either desktop.

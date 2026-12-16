@@ -104,7 +104,10 @@ private struct ProfileEditor: View {
             Picker("Service", selection: $kind) {
                 ForEach(destinationNames.keys.filter { $0 != "script" }.sorted(), id: \.self) { key in Text(destinationNames[key]!).tag(key) }
             }.disabled(!initial.isEmpty).onChange(of:kind) { _ in user = ""; password = "" }
-            if let device = devices[kind] {
+            if let fields = integrations[kind] {
+                IntegrationLogin(fields: fields, host: $host, user: $user, password: $password, keep: !initial.isEmpty, fixedHost: !initial.isEmpty)
+                Text(fields.note).foregroundStyle(.secondary)
+            } else if let device = devices[kind] {
                 FormInput(device.host,text:$host,hint:device.hint).disabled(!initial.isEmpty)
                 FormInput(device.secret,text:$password,hint:initial.isEmpty ? "Required" : "Leave blank to keep saved secret",secure:true)
                 Text(device.note).foregroundStyle(.secondary)
@@ -121,7 +124,7 @@ private struct ProfileEditor: View {
             HStack {
                 Button("Save profile") {
                     library.perform("Saving server…") {
-                        try await library.api("profiles", ["id": initial.string("id"), "name": name, "host": host, "kind": kind, "user": devices[kind] != nil && !password.isEmpty ? "api" : user, "password": password])
+                        try await library.api("profiles", ["id": initial.string("id"), "name": name, "host": host, "kind": kind, "user": (devices[kind] != nil || kind == "rest") && !password.isEmpty ? "api" : user, "password": password])
                         close()
                         library.notice = "Server profile saved."
                     }

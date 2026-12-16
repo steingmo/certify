@@ -32,7 +32,8 @@ const DEST_NAMES = {
   script: 'Custom executable',
 };
 const isWinRM = (k) => k === 'winrm-iis' || k === 'winrm-rds';
-const usesLogin = (k) => !!devices[k] || k === 'synology' || isWinRM(k);
+let integrations = {};
+const usesLogin = (k) => !!integrations[k]?.secret || !!devices[k] || k === 'synology' || isWinRM(k);
 
 const state = {
   config: null,
@@ -125,6 +126,8 @@ async function refresh(background = false) {
   const reqs = [api('bootstrap')];
   if (state.page === 'activity') reqs.push(api('activity?limit=500'));
   const [boot, act] = await Promise.all(reqs);
+  integrations = boot.integrations || {};
+  for (const [kind, spec] of Object.entries(integrations)) DEST_NAMES[kind] = spec.name;
   state.team = boot.team || {};
   state.health = boot.health || {};
   state.installed = boot.scheduler?.installed;
@@ -1064,6 +1067,35 @@ function openDestinationModal(certId, initial = {}) {
       </div>
     `;
 
+    const spec=integrations[service];
+    if (spec) {
+      const field=(id,label,hint)=>{
+        const input=modal.querySelector('#'+id);
+        input.closest('.field').querySelector('label').textContent=label;
+        input.placeholder=hint;
+        return input;
+      };
+      const target=field('dm-target',spec.target,spec.example);
+      const note=document.createElement('p');
+      note.className='row-sub';
+      note.textContent=spec.note;
+      target.closest('.field').append(note);
+      if (spec.choices) {
+        const picker=document.createElement('select');
+        picker.id='dm-target';
+        for (const item of spec.choices) picker.add(new Option(item,item));
+        target.replaceWith(picker);
+      }
+      if (!prof) {
+        field('dm-host',spec.host,spec.hint);
+        if (spec.secret) {
+          const keep=initial.kind===service && !initial.profileId;
+          field('dm-pass',spec.secret, keep?'Leave blank to keep login':'Required');
+          if (spec.user) field('dm-user',spec.user,keep?'Leave blank to keep login':'Enter username');
+          else modal.querySelector('#dm-user').closest('.field').hidden=true;
+        }
+      }
+    }
     const device=devices[service];
     if (device) {
       const target=modal.querySelector('#dm-target');
@@ -1098,7 +1130,7 @@ function openDestinationModal(certId, initial = {}) {
       profileId,
       host: prof ? prof.host : (document.getElementById('dm-host')?.value.trim() || ''),
       target: document.getElementById('dm-target').value.trim(),
-      user: device && !prof && modal.querySelector('#dm-pass').value ? 'api' : document.getElementById('dm-user')?.value.trim() || '',
+      user: (device || service==='rest') && !prof && modal.querySelector('#dm-pass').value ? 'api' : document.getElementById('dm-user')?.value.trim() || '',
       password: document.getElementById('dm-pass')?.value || '',
       endpoint: document.getElementById('dm-endpoint').value.trim(),
     });
@@ -1328,6 +1360,7 @@ function renderServers(root) {
         <div class="field"><label>Username</label><input type="text" id="s-user" placeholder="Administrator or DOMAIN\\admin" /></div>
         <div class="field"><label>Password</label><input type="password" id="s-pass" placeholder="Enter password" /></div>
       </div>
+      <p class="row-sub" id="s-note"></p>
       <button class="btn btn-primary" id="s-save">Save profile</button>
     </div>
   `;
@@ -1337,10 +1370,15 @@ function renderServers(root) {
     const host = document.getElementById('s-host');
     host.placeholder = isWinRM(k) ? 'server.example.com:5986' : k === 'synology' ? 'nas.example.com:5001' : k === 'azure' ? 'my-vault' : 'user@server.example.com';
     const device=devices[k];
-    if (device) host.placeholder=device[1];
-    host.closest('.field').querySelector('label').textContent=device?.[0] || 'Host / login';
-    root.querySelector('#s-user').closest('.field').hidden=!!device;
-    root.querySelector('#s-pass').closest('.field').querySelector('label').textContent=device?.[4] || 'Password';
+    const spec=integrations[k];
+    if (device || spec) host.placeholder=spec?.hint || device[1];
+    host.closest('.field').querySelector('label').textContent=spec?.host || device?.[0] || 'Host / login';
+    const user=root.querySelector('#s-user');
+    user.closest('.field').hidden=!!device || k==='rest';
+    user.closest('.field').querySelector('label').textContent=spec?.user || 'Username';
+    user.placeholder=spec?.user || 'Enter username';
+    root.querySelector('#s-note').textContent=spec?.note || device?.[5] || '';
+    root.querySelector('#s-pass').closest('.field').querySelector('label').textContent=spec?.secret || device?.[4] || 'Password';
     document.getElementById('s-creds').style.display = usesLogin(k) ? 'grid' : 'none';
   };
   document.getElementById('s-kind').onchange = () => {
@@ -1354,7 +1392,7 @@ function renderServers(root) {
       name: document.getElementById('s-name').value.trim(),
       kind: document.getElementById('s-kind').value,
       host: document.getElementById('s-host').value.trim(),
-      user: devices[root.querySelector('#s-kind').value] ? 'api' : document.getElementById('s-user').value.trim(),
+      user: (devices[root.querySelector('#s-kind').value] || root.querySelector('#s-kind').value==='rest') ? 'api' : document.getElementById('s-user').value.trim(),
       password: document.getElementById('s-pass').value,
     });
     state.notice = 'Server profile saved.';

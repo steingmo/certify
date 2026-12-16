@@ -400,7 +400,7 @@ function configureDestination(cert, input, remove = false) {
       if (delivery.usesLogin(kind) && !next.profileId) {
         if (user && password) module.exports.keychainSet(account, { user, password });
         else if (user || password || previous?.kind !== kind || host !== previous.host || !module.exports.keychainGet(account)) {
-          throw new Error(require('./connectors').isConnector(kind) ? 'Enter the API token or keystore password.' : kind === 'synology' ? 'Enter both DSM username and password for this host.' : 'Enter both WinRM username and password for this host.');
+          throw new Error(require('./integrations').has(kind) ? 'Complete the credentials for this destination.' : require('./connectors').isConnector(kind) ? 'Enter the API token or keystore password.' : kind === 'synology' ? 'Enter both DSM username and password for this host.' : 'Enter both WinRM username and password for this host.');
         }
       }
       if (previous) rows[rows.indexOf(previous)] = next;

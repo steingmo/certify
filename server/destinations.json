@@ -1,0 +1,77 @@
+{
+  "exchange": {
+    "name":"Microsoft Exchange Server", "host":"WinRM host", "hint":"mail.example.com:5986",
+    "target":"Exchange services", "example":"IIS", "choices":["IIS","SMTP","IIS,SMTP"],
+    "user":"Windows username", "secret":"Windows password",
+    "note":"On-premises Exchange via WinRM HTTPS. Requires the Exchange management snap-in. SMTP may replace the default transport certificate."
+  },
+  "rdgateway": {
+    "name":"Remote Desktop Gateway", "host":"WinRM host", "hint":"broker.example.com:5986",
+    "target":"RDS role", "example":"RDGateway", "choices":["RDGateway"],
+    "user":"Windows username", "secret":"Windows password",
+    "note":"Connect to the RDS deployment's connection broker over WinRM HTTPS. Changes only the RD Gateway role."
+  },
+  "vcenter": {
+    "name":"VMware vCenter", "host":"vCenter DNS name", "hint":"vc.example.com",
+    "target":"Certificate", "example":"Machine SSL", "choices":["Machine SSL"],
+    "user":"SSO username", "secret":"SSO password",
+    "note":"Replaces Machine SSL via the vSphere API. The issuer must already be trusted. Services may restart and disconnect clients."
+  },
+  "proxmox": {
+    "name":"Proxmox VE", "host":"SSH login", "hint":"root@node.example.com",
+    "target":"Node service", "example":"pveproxy", "choices":["pveproxy"],
+    "note":"Runs pvenode on this node and restarts pveproxy. Requires privileged SSH access."
+  },
+  "haproxy": {
+    "name":"HAProxy", "host":"SSH login", "hint":"admin@proxy.example.com",
+    "target":"Existing PEM file", "example":"/etc/haproxy/certs/site.pem",
+    "note":"Replaces a combined PEM, validates /etc/haproxy/haproxy.cfg and reloads HAProxy with sudo. Keeps the owner and removes public access."
+  },
+  "traefik": {
+    "name":"Traefik", "host":"SSH login", "hint":"admin@proxy.example.com",
+    "target":"Dynamic YAML file", "example":"/etc/traefik/dynamic/site.yml",
+    "note":"Creates a dedicated configuration in a watched file-provider directory. Traefik must see the same absolute paths and read the private key as the SSH user or root."
+  },
+  "docker": {
+    "name":"Docker", "host":"SSH login", "hint":"admin@docker.example.com",
+    "target":"Container and mount", "example":"web:/srv/web/tls",
+    "note":"Use container:host-directory. Updates fullchain.pem and privkey.pem in an existing directory bind mount, then restarts the container."
+  },
+  "kubernetes": {
+    "name":"Kubernetes", "host":"kubectl context", "hint":"production",
+    "target":"Namespace / Secret", "example":"default/web-tls",
+    "note":"Uses local kubectl credentials. Patches only tls.crt and tls.key on an existing kubernetes.io/tls Secret."
+  },
+  "appgateway": {
+    "name":"Azure Application Gateway", "host":"Azure resource", "hint":"subscription-id/resource-group/gateway",
+    "target":"SSL certificate name", "example":"public-listener",
+    "note":"Use subscription GUID/resource group/gateway. Updates an existing uploaded RSA certificate through Azure CLI. Key Vault references are excluded."
+  },
+  "acm": {
+    "name":"AWS Certificate Manager", "host":"AWS CLI profile", "hint":"default",
+    "target":"Imported ACM ARN", "example":"arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000",
+    "note":"Reimports into an existing imported certificate using AWS CLI. The ARN determines the account and region."
+  },
+  "qnap": {
+    "name":"QNAP QTS", "host":"SSH login", "hint":"admin@nas.example.com",
+    "target":"QTS service", "example":"stunnel", "choices":["stunnel"],
+    "note":"For QTS systems using /etc/stunnel. Requires administrator SSH access and an intermediate chain. Restarts the NAS web and TLS services."
+  },
+  "plesk": {
+    "name":"Plesk for Linux", "host":"SSH login", "hint":"root@panel.example.com",
+    "target":"Domain and name", "example":"example.com/Site Certificate",
+    "note":"Updates an existing certificate in the domain repository using Plesk CLI. Use domain/certificate name. Keep the certificate assigned to the site."
+  },
+  "cpanel": {
+    "name":"cPanel", "host":"cPanel host", "hint":"panel.example.com:2083",
+    "target":"Site domain", "example":"example.com",
+    "user":"cPanel username", "secret":"cPanel API token",
+    "note":"Uses cPanel UAPI over HTTPS to install the certificate on the specified domain. The default port is 2083."
+  },
+  "rest": {
+    "name":"Custom REST API", "host":"HTTPS host", "hint":"certs.example.com:443",
+    "target":"Resource path", "example":"/api/certificates/web",
+    "secret":"Bearer token",
+    "note":"Only use an endpoint you trust with private keys. Tests with GET. Sends PUT JSON containing certificate, chain, fullchain and privateKey in PEM format. Return HTTP 204 or HTTP 200 with JSON and success set to true."
+  }
+}

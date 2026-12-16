@@ -1,15 +1,50 @@
 import SwiftUI
 
+struct IntegrationFields: Decodable {
+    let name, host, hint, target, example, note: String
+    let choices: [String]?
+    let secret, user: String?
+}
+
+let integrations: [String: IntegrationFields] = {
+    guard let url = Bundle.main.resourceURL?.appendingPathComponent("server/destinations.json"),
+          let data = try? Data(contentsOf: url) else { return [:] }
+    return (try? JSONDecoder().decode([String: IntegrationFields].self, from: data)) ?? [:]
+}()
+
+private func defaultTarget(_ kind: String) -> String {
+    if kind == "rds" || kind == "winrm-rds" { return "RDGateway" }
+    return integrations[kind]?.choices?.first ?? ""
+}
+
+struct IntegrationLogin: View {
+    let fields: IntegrationFields
+    @Binding var host: String
+    @Binding var user: String
+    @Binding var password: String
+    let keep: Bool
+    var fixedHost = false
+    var body: some View {
+        FormInput(fields.host, text: $host, hint: fields.hint).disabled(fixedHost)
+        if let label = fields.user {
+            FormInput(label, text: $user, hint: keep ? "Leave blank to keep login" : "Enter username")
+        }
+        if let label = fields.secret {
+            FormInput(label, text: $password, hint: keep ? "Leave blank to keep login" : "Required", secure: true)
+        }
+    }
+}
+
 let destinationNames = [
     "cloudflare":"Cloudflare custom SSL", "fortigate":"FortiGate", "pfsense":"pfSense REST API v2", "unifi":"UniFi Network (Linux)",
     "sftp": "SFTP", "nginx": "Nginx", "apache": "Apache", "iis": "Windows IIS (SSH)",
     "rds": "Remote Desktop Services (SSH)", "winrm-iis": "Windows IIS (WinRM)",
     "winrm-rds": "Remote Desktop Services (WinRM)", "azure": "Azure Key Vault",
     "synology": "Synology DSM", "script": "Custom executable"
-]
+].merging(integrations.mapValues { $0.name }) { existing, _ in existing }
 
 func isWinRM(_ kind: String) -> Bool { kind == "winrm-iis" || kind == "winrm-rds" }
-func usesLogin(_ kind: String) -> Bool { devices[kind] != nil || kind == "synology" || isWinRM(kind) }
+func usesLogin(_ kind: String) -> Bool { integrations[kind]?.secret != nil || devices[kind] != nil || kind == "synology" || isWinRM(kind) }
 
 extension Certificate {
     var canDeploy: Bool { data.string("env") != "staging" && !data.flag("revoked") }
@@ -206,12 +241,12 @@ private struct DestinationEditor: View {
     private var canKeepLogin: Bool { initial.string("profileId").isEmpty && usesLogin(initial.string("kind")) && initial.string("kind") == service && initial.string("host") == host }
     private var ready: Bool {
         guard !target.isEmpty, service == "script" || !address.isEmpty else { return false }
-        return !usesLogin(service) || profile != nil || ((devices[service] != nil || !user.isEmpty) && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
+        return !usesLogin(service) || profile != nil || ((devices[service] != nil || service == "rest" || !user.isEmpty) && !secret.isEmpty) || (canKeepLogin && user.isEmpty && secret.isEmpty)
     }
     private var service: String { profile?.string("kind") ?? kind }
     private var address: String { profile?.string("host") ?? host }
     private var input: JSON {
-        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": devices[service] != nil && !secret.isEmpty ? "api" : user,
+        ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": (devices[service] != nil || service == "rest") && !secret.isEmpty ? "api" : user,
          "password": secret, "profileId": profileID, "endpoint": endpoint, "retryScript": retryScript]
     }
     private func save() {
@@ -230,7 +265,7 @@ private struct DestinationEditor: View {
                 Text(library.profiles[i].string("name")).tag(library.profiles[i].string("id"))
             }
         }.onChange(of: profileID) { _ in
-            user = ""; secret = ""; target = (service == "rds" || service == "winrm-rds") ? "RDGateway" : ""
+            user = ""; secret = ""; target = defaultTarget(service)
             if profileID.isEmpty { host = "" }
         }
         if let profile {
@@ -239,7 +274,7 @@ private struct DestinationEditor: View {
         Picker("Destination type", selection: $kind) {
             ForEach(destinationNames.keys.sorted(), id: \.self) { key in Text(destinationNames[key]!).tag(key) }
         }.onChange(of: kind) { new in
-            host = ""; user = ""; secret = ""; target = (new == "rds" || new == "winrm-rds") ? "RDGateway" : ""
+            host = ""; user = ""; secret = ""; target = defaultTarget(new)
         }
         }
         if service == "script" {
@@ -248,6 +283,18 @@ private struct DestinationEditor: View {
                 Button("Choose…") { if let path = chooseFile() { target = path } }
             }
             Text("Choose a trusted executable. It runs as you and receives the certificate directory and domain.").foregroundStyle(.secondary)
+        } else if let fields = integrations[service] {
+            if profile == nil {
+                IntegrationLogin(fields: fields, host: $host, user: $user, password: $secret, keep: canKeepLogin)
+            }
+            if let options = fields.choices {
+                Picker(fields.target, selection: $target) {
+                    ForEach(options, id: \.self) { Text($0) }
+                }
+            } else {
+                FormInput(fields.target, text: $target, hint: fields.example)
+            }
+            Text(fields.note).foregroundStyle(.secondary)
         } else if let device = devices[service] {
             if profile == nil {
                 FormInput(device.host, text:$host, hint:device.hint)

@@ -25,6 +25,7 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
   app.get('/api/bootstrap', (req, res) => {
     const providers = auto.listProviders();
     res.json({
+      integrations: require('./destinations.json'),
       team: team.summary(auto),
       health: ops.health(auto),
       profiles: state.profiles(),

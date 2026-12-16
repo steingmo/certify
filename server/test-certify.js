@@ -812,3 +812,163 @@ test('team dashboard isolates desktop routes, limits roles, supports revocation 
   auto.updateCertificate(c.id,{revoked:true});
   assert.equal((await get('/inventory',viewer)).status,503);
 });
+
+const integrations = require('./integrations');
+const specs = require('./destinations.json');
+const login42 = {user:'manager', password:'test-secret-42'};
+const files42 = {cert:pem,key:key.toString(),full:pem+'\n'+pem};
+function target42(kind) {
+  const spec=specs[kind];
+  const host=kind==='appgateway'?'00000000-0000-0000-0000-000000000001/group/gateway':spec.hint;
+  return {kind,host,target:spec.example};
+}
+
+test('4.2 destinations validate profile examples and reject unsafe or mismatched targets',()=>{
+  for (const [kind,spec] of Object.entries(specs)) {
+    const dest=target42(kind);
+    delivery.validate(dest);
+    assert.equal(delivery.usesLogin(kind),!!spec.secret,kind);
+    assert.throws(()=>delivery.validate({...dest,target:'../other;invalid'}));
+    assert.throws(()=>delivery.validate({...dest,host:'-wrong host'}));
+  }
+  for (const kind of ['vcenter','plesk','cpanel']) {
+    assert.throws(()=>delivery.validateBundle(new crypto.X509Certificate(pem),pem,target42(kind)),/does not cover/);
+  }
+});
+
+test('WinRM delivers the PFX only after preflight for Exchange and RD Gateway', async t=>{
+  const run=t.mock.method(require('./winrm'),'runPowerShell',async()=>({}));
+  for (const kind of ['exchange','rdgateway']) {
+    const dest=target42(kind);
+    await delivery.preflight(cert,{...dest,...login42},auto);
+    const check=run.mock.calls.at(-1).arguments;
+    assert(!JSON.parse(check[3]).pfx);
+    await integrations.send(dest,login42,files42,null,auto);
+    const [, ,script,input]=run.mock.calls.at(-1).arguments;
+    const data=JSON.parse(input);
+    assert(data.pfx && data.password);
+    assert(!script.includes(data.password));
+    assert.match(script,kind==='exchange'?/Enable-ExchangeCertificate/:/Set-RDCertificate -Role RDGateway/);
+    assert.equal(data.services,dest.target);
+  }
+});
+
+test('vCenter, cPanel and REST use HTTPS and never forward secrets across redirects',async t=>{
+  const calls=[];
+  t.mock.method(global,'fetch',async(url,options)=>{
+    const {method,headers,body,redirect}=options;
+    calls.push({url,method,body});
+    assert.equal(redirect,'error');
+    assert(url.startsWith('https://'));
+    assert(!url.includes(login42.password));
+    if (url.endsWith('/api/session')) return method==='POST'?Response.json('session',{status:201}):new Response(null,{status:204});
+    if (url.includes('/api/vcenter/')) {
+      assert.equal(headers['vmware-api-session-id'],'session');
+      return method==='PUT'?new Response(null,{status:204}):Response.json({});
+    }
+    if (url.includes('/execute/SSL/')) return Response.json({result:{status:1}});
+    return Response.json({success:true});
+  });
+  for (const kind of ['vcenter','cpanel','rest']) {
+    const dest=target42(kind);
+    const start=calls.length;
+    await integrations.send(dest,login42,null);
+    assert(!calls.slice(start).some(c=>c.body));
+    await integrations.send(dest,login42,files42);
+    const changes=calls.slice(start).filter(c=>c.body);
+    assert.equal(changes.length,1);
+    const update=changes[0];
+    if (kind==='cpanel') {
+      assert.equal(update.body.get('domain'),dest.target);
+      assert.equal(update.body.get('key').trim(),key.toString().trim());
+      assert(update.body.get('cabundle'));
+    } else {
+      const data=JSON.parse(update.body);
+      assert.equal((data.key || data.privateKey).trim(),key.toString().trim());
+    }
+  }
+  global.fetch.mock.mockImplementation(async()=>new Response(login42.password,{status:200}));
+  await assert.rejects(integrations.send(target42('rest'),login42,files42),e=>e.message.includes('invalid JSON') && !e.message.includes(login42.password));
+  global.fetch.mock.mockImplementation(async()=>new Response(login42.password,{status:403}));
+  await assert.rejects(integrations.send(target42('rest'),login42,files42),e=>e.message.includes('403') && !e.message.includes(login42.password));
+});
+
+test('cloud and Kubernetes updates scope the command and always remove temporary secrets',async()=>{
+  for (const kind of ['acm','kubernetes','appgateway']) {
+    const dest=target42(kind);
+    let writes=0, temp;
+    const execute=async(bin,args,input,capture)=>{
+      assert(!args.join(' ').includes('PRIVATE KEY'));
+      if (capture) return {aws:'IMPORTED',kubectl:'kubernetes.io/tls',az:JSON.stringify({name:dest.target,vault:null})}[bin];
+      writes++;
+      const get=name=>args[args.indexOf(name)+1];
+      if (kind==='acm') {
+        assert.equal(get('--region'),'us-east-1');
+        temp=get('--private-key').slice('fileb://'.length);
+        assert.equal(fs.readFileSync(temp,'utf8').trim(),key.toString().trim());
+      } else if (kind==='kubernetes') {
+        assert.equal(get('--context'),dest.host);
+        temp=get('--patch-file');
+        const patch=JSON.parse(fs.readFileSync(temp,'utf8'));
+        assert.equal(patch[0].op,'test');
+        assert.equal(patch[2].path,'/data/tls.key');
+      } else {
+        temp=get('--cert-file');
+        assert(fs.statSync(temp).size>0);
+        assert(get('--cert-password').startsWith('@'));
+        assert(!args.includes(fs.readFileSync(get('--cert-password').slice(1),'utf8')));
+      }
+      throw new Error('simulated update failure');
+    };
+    await integrations.send(dest,null,null,null,auto,execute);
+    assert.equal(writes,0);
+    await assert.rejects(integrations.send(dest,null,files42,null,auto,execute),/simulated/);
+    assert.equal(writes,1);
+    assert(!fs.existsSync(path.dirname(temp)));
+  }
+  await assert.rejects(integrations.send(target42('appgateway'),null,files42,null,auto,async()=>JSON.stringify({name:'public-listener',vault:'secret'})),/Key Vault/);
+});
+
+test('SSH destinations use fixed commands and stdin, with no key material during connection tests',async()=>{
+  for (const kind of ['proxmox','docker','traefik','qnap','plesk','haproxy']) {
+    const dest=target42(kind);
+    for (const f of [null,files42]) {
+      await integrations.send(dest,null,f,async(host,script,input)=>{
+        assert.equal(host,dest.host);
+        assert(!script.includes('PRIVATE KEY'));
+        execFileSync('/bin/sh',['-n'],{input:script});
+        if (f) assert.equal(Buffer.from(input.trim().split('\n')[3],'base64').toString().trim(),key.toString().trim());
+        else assert.equal(input,undefined);
+      });
+    }
+  }
+});
+
+test('Docker rolls back both PEM files on restart failure, Traefik protects unrelated configuration',async()=>{
+  const folder=fs.mkdtempSync('/tmp/ct-deployment-');
+  try {
+    const docker=path.join(folder,'docker');
+    const config=path.join(folder,'site.yml');
+    const full=path.join(folder,'fullchain.pem'),priv=path.join(folder,'privkey.pem');
+    fs.writeFileSync(full,'previous chain');fs.writeFileSync(priv,'previous key',{mode:0o600});
+    fs.writeFileSync(docker,'#!/bin/sh\nif [ "$1" = inspect ]; then echo "$MOUNT"; exit 0; fi\ntest "$FAIL" = no\n',{mode:0o700});
+    let fail='yes';
+    const local=async(host,script,input)=>execFileSync('/bin/sh',['-c',script],{input,stdio:'pipe',env:{PATH:folder+':/usr/bin:/bin',MOUNT:folder,FAIL:fail}});
+    const dest={kind:'docker',host:'host',target:'web:'+folder};
+    await assert.rejects(integrations.send(dest,null,files42,local));
+    assert.equal(fs.readFileSync(full,'utf8'),'previous chain');
+    assert.equal(fs.readFileSync(priv,'utf8'),'previous key');
+    fail='no';
+    await integrations.send(dest,null,files42,local);
+    assert.equal(fs.readFileSync(priv,'utf8').trim(),key.toString().trim());
+    const traefik={kind:'traefik',host:'host',target:config};
+    fs.writeFileSync(config,'existing config');
+    await assert.rejects(integrations.send(traefik,null,files42,local));
+    assert.equal(fs.readFileSync(config,'utf8'),'existing config');
+    fs.unlinkSync(config);
+    await integrations.send(traefik,null,files42,local);
+    const yaml=fs.readFileSync(config,'utf8');
+    const keyPath=yaml.match(/keyFile: "([^"]+)"/)[1];
+    assert.equal(fs.readFileSync(keyPath,'utf8').trim(),key.toString().trim());
+  } finally {fs.rmSync(folder,{recursive:true,force:true});}
+});

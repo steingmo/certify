@@ -4,24 +4,27 @@ const tls = require('node:tls');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { describe } = require('./files');
+const integrations = require('./integrations');
 const connectors = require('./connectors');
 const winrm = require('./winrm');
 const platform = require('./platform');
 
 const isWinrm = (kind) => kind === 'winrm-iis' || kind === 'winrm-rds';
-const usesLogin = (kind) => connectors.isConnector(kind) || kind === 'synology' || isWinrm(kind);
+const usesLogin = (kind) => integrations.needsLogin(kind) || connectors.isConnector(kind) || kind === 'synology' || isWinrm(kind);
 const sshBin = () => platform.sshBinary('ssh');
 const sftpBin = () => platform.sshBinary('sftp');
 
 const sshOptions = ['-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=15'];
 const formats = ['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem'];
 
-function run(bin, args, input = '') {
+function run(bin, args, input = '', capture = false) {
   return new Promise((resolve, reject) => {
     const env = platform.isWin
       ? process.env
       : { HOME: process.env.HOME, PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK };
-    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', 'ignore', 'pipe'], env });
+    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', capture ? 'pipe' : 'ignore', 'pipe'], env, windowsHide: true });
+    let output = '';
+    if (capture) child.stdout.on('data',chunk=>{ if (output.length < 4096) output += chunk.toString(); });
     let diagnostic = '';
     const base = path.basename(bin).toLowerCase();
     child.stderr.on('data', chunk => {
@@ -30,15 +33,18 @@ function run(bin, args, input = '') {
       const messages = chunk.toString().replace(/configuration file .* test failed/ig, 'configuration file test failed').match(allowed);
       if (messages) diagnostic = (diagnostic + ' ' + messages.join('. ')).slice(-300);
     });
-    child.on('error', reject);
+    child.on('error', err => reject(err.code === 'ENOENT'
+      ? new Error(path.basename(bin) + ' is unavailable. Install the CLI and make it available to Certify.')
+      : err));
     child.stdin.on('error', reject);
     child.stdin.end(input);
-    child.on('close', code => code === 0 ? resolve() : reject(new Error(path.basename(bin) + ' failed.' + (diagnostic || ' Check permissions, connection and target configuration.'))));
+    child.on('close', code => code === 0 ? resolve(capture ? output.trim() : undefined) : reject(new Error(path.basename(bin) + ' failed.' + (diagnostic || ' Check permissions, connection and target configuration.'))));
   });
 }
 
 function validate({ kind, host, target }) {
   if (!kind) return;
+  if (integrations.has(kind)) return integrations.validate({kind,host,target});
   if (connectors.isConnector(kind)) return connectors.validate({kind,host,target});
   if (kind === 'script') {
     if (!path.isAbsolute(target) || !fs.statSync(target).isFile()) throw new Error('Select a trusted executable.');
@@ -122,7 +128,7 @@ try {
 `;
 
 function account(certId, destinationId, kind = 'synology') {
-  const prefix = connectors.isConnector(kind) ? kind + '-' : isWinrm(kind) ? 'winrm-' : 'dsm-';
+  const prefix = (integrations.has(kind) || connectors.isConnector(kind)) ? kind + '-' : isWinrm(kind) ? 'winrm-' : 'dsm-';
   return prefix + certId + (destinationId && destinationId !== 'legacy' ? '-' + destinationId : '');
 }
 
@@ -150,9 +156,13 @@ async function preflight(cert, dest, auto, execute = run) {
   const { host, kind, target } = dest;
   if (!kind) throw new Error('Choose a destination type.');
   validate(dest);
-  if (connectors.isConnector(kind)) {
+  if (connectors.isConnector(kind) || integrations.has(kind)) {
     const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
-    const login = dest.profileId ? serviceLogin(cert,dest,auto) : dest.password ? dest : previous && serviceLogin(cert,previous,auto);
+    const login = !usesLogin(kind) ? null : dest.profileId ? serviceLogin(cert,dest,auto) : dest.password ? dest : previous && serviceLogin(cert,previous,auto);
+    if (integrations.has(kind)) {
+      await integrations.send(dest,login,null,connectorSSH(execute),auto,execute);
+      return 'Target checked. No certificate was written. Deployment may require additional permissions.';
+    }
     await connectors.send(dest,login,null,connectorSSH(execute),auto);
     return 'Connection succeeded. Write and restart permissions are only checked during deployment.';
   }
@@ -227,6 +237,8 @@ async function deploy(cert, auto, execute = run) {
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||
       new crypto.X509Certificate(read('fullchain.pem')).fingerprint256 !== leaf.fingerprint256) throw new Error('Check certificate validity and key before deploying.');
   validateBundle(leaf, read('fullchain.pem'), cert.delivery);
+  if (integrations.has(kind)) return integrations.send(cert.delivery, usesLogin(kind) ? serviceLogin(cert,cert.delivery,auto) : null,
+    {key:key.toString(),full:read('fullchain.pem').toString(),cert:read('cert.pem').toString()},connectorSSH(execute),auto,execute);
   if (connectors.isConnector(kind)) return connectors.send(cert.delivery,serviceLogin(cert,cert.delivery,auto),
     { key:key.toString(), full:read('fullchain.pem').toString(), cert:read('cert.pem').toString() },connectorSSH(execute),auto);
   if (kind === 'script') return execute(target, [dir, cert.domains[0]]);
@@ -357,6 +369,9 @@ function validateBundle(leaf, full, dest) {
   if (Date.parse(leaf.validFrom) > Date.now()) throw new Error('Certificate is not valid yet. Check your clock.');
   const names = [];
   if (['iis','winrm-iis'].includes(dest.kind)) names.push(dest.target);
+  if (dest.kind === 'cpanel') names.push(dest.target);
+  if (dest.kind === 'plesk') names.push(dest.target.split('/')[0]);
+  if (dest.kind === 'vcenter') names.push(dest.host.split(':')[0]);
   if (dest.endpoint) names.push(endpoint(dest.endpoint).host);
   for (const host of names) {
     if (!(require('node:net').isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host)))

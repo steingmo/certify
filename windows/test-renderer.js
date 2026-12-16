@@ -12,8 +12,9 @@ test('Windows inventory, import, requests and navigation', async t => {
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
-  await page.addInitScript(() => {
-    const data = { team:{addresses:['127.0.0.1'],rows:[{id:'a',domain:'example.org',host:'linux',target:'/srv',kind:'nginx',endpoint:'example.org',status:'Failed'}]}, certificates: [], providers: [{ id: 'id', name: 'My DNS' }], types: [], profiles: [] };
+  const specs = require('../server/destinations.json');
+  await page.addInitScript(integrations => {
+    const data = { integrations, team:{addresses:['127.0.0.1'],rows:[{id:'a',domain:'example.org',host:'linux',target:'/srv',kind:'nginx',endpoint:'example.org',status:'Failed'}]}, certificates: [], providers: [{ id: 'id', name: 'My DNS' }], types: [], profiles: [] };
     window.certify = {
       getConfig: async () => ({ version: 'test' }), setTraySummary() {}, onProgress() {},
       chooseFile: async () => 'test.pfx',
@@ -29,7 +30,7 @@ test('Windows inventory, import, requests and navigation', async t => {
         return { data };
       },
     };
-  });
+  }, specs);
   await page.goto(pathToFileURL(path.resolve(__dirname, 'renderer/index.html')).href);
   const click = selector => page.locator(selector).click();
   await page.waitForSelector('#first-import');
@@ -112,7 +113,21 @@ test('Windows inventory, import, requests and navigation', async t => {
     assert.equal(await page.getAttribute('#dm-pass','type'),'password');
     assert(await page.isVisible('#dm-target'));
   }
+  for (const [kind,spec] of Object.entries(specs)) {
+    await page.selectOption('#dm-kind',kind);
+    assert.equal(await page.getAttribute('#dm-host','placeholder'),spec.hint);
+    assert.equal(await page.isVisible('#dm-user'),!!spec.user,kind);
+    assert.equal(await page.isVisible('#dm-pass'),!!spec.secret,kind);
+    if (spec.choices) assert.equal(await page.inputValue('#dm-target'),spec.choices[0]);
+    else assert.equal(await page.getAttribute('#dm-target','placeholder'),spec.example);
+  }
   await click('#dm-close');
+  await click('[data-page="servers"]');
+  for (const [kind,spec] of Object.entries(specs)) {
+    await page.selectOption('#s-kind',kind);
+    assert.equal(await page.isVisible('#s-user'),!!spec.user,kind);
+    assert.equal(await page.isVisible('#s-pass'),!!spec.secret,kind);
+  }
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.setViewportSize({ width: 920, height: 600 });
   for (const id of await page.locator('[data-page]').evaluateAll(items => items.map(b => b.dataset.page))) {
