@@ -111,6 +111,7 @@ function certDays(c) {
 }
 
 function destHealth(c, d) {
+  if (d.retry?.queued) return 'Queued';
   if (d.error) return 'Failed';
   if (!c.fingerprint) return 'Missing files';
   if (d.verified && d.verified === c.fingerprint) return 'Verified live';
@@ -389,14 +390,15 @@ async function previousVersions(c) {
   const data = await ask('Restore ' + c.domains[0] + '?',
     '<p>The current files will be backed up. Review DNS names before deploying.</p><div class="field"><label>Backup</label><select name="version">' +
     versions.map((v,i) => '<option value="' + i + '">' + esc(v.saved + ' · expires ' + v.expires.slice(0,10) + ' · ' + v.fingerprint.slice(0,11)) + '</option>').join('') +
-    '</select></div>', 'Restore locally');
+    '</select></div>' + (c.env !== 'staging' && c.destinations?.length ? '<label><input type="checkbox" name="redeploy"> Immediately send the restored certificate and key to all saved destinations</label>' : ''), 'Restore');
   if (!data) return;
   const v = versions[data.version];
   await perform('Restoring files…', async () => {
     await api('manage/' + c.id + '/rollback', { id:v.id, fingerprint:v.fingerprint, before:c.fingerprint });
-    state.notice = 'Previous version restored.';
+    if (data.redeploy) await api('manage/' + c.id + '/batch', {ids:c.destinations.map(d=>d.id)});
+    state.notice = data.redeploy ? 'Restored and deployed.' : 'Previous version restored.';
   });
-  if (!state.error && c.env !== 'staging' && c.destinations?.length) await deploy(c,c.destinations);
+
 }
 
 async function transfer(action) {
@@ -1038,6 +1040,11 @@ function renderDeployments(root) {
               ${verifiable.length ? `<button class="btn btn-sm" data-verify="${esc(c.id)}">Verify all (${verifiable.length})</button>` : ''}
               <button class="btn btn-sm" data-add-dest="${esc(c.id)}">+ Add destination</button>
             </div>
+            ${dests.length ? `<div class="flex-row" style="margin-bottom:12px">
+              <button class="btn btn-sm" data-policy="${esc(c.id)}">Deployment schedule</button>
+              <button class="btn btn-sm" data-rehearse="${esc(c.id)}">Rehearse…</button>
+              <span class="row-sub">${c.policy?.paused ? 'Automatic deployment paused' : c.policy?.start ? esc(c.policy.start+' – '+c.policy.end)+' local' : 'Any time'}${c.policy?.sequential ? ' · Sequential' : ''}</span>
+            </div>` : ''}
             <div class="list">
               ${dests.length ? dests.map((d) => {
                 const h = destHealth(c, d);
@@ -1066,6 +1073,21 @@ function renderDeployments(root) {
 
   root.querySelectorAll('[data-dm]').forEach((b) => { b.onclick = () => { state.deployByServer = b.dataset.dm === 'srv'; render(); }; });
   document.getElementById('dep-import').onclick = startImport;
+  root.querySelectorAll('[data-policy]').forEach(b => b.onclick = async () => {
+    const c = eligible.find(c=>c.id===b.dataset.policy), p = c.policy || {};
+    const data = await ask('Deployment schedule', `
+      <p>Local time, daily. Leave both blank for any time. Allow at least 15 minutes for a scheduled check. Renewals and manual deployments continue.</p>
+      <div class="field"><label>Start</label><input type="time" name="start" value="${esc(p.start || '')}"></div>
+      <div class="field"><label>End</label><input type="time" name="end" value="${esc(p.end || '')}"></div>
+      <p><label><input name="paused" type="checkbox" ${p.paused?'checked':''}> Pause automatic deployments and retries</label></p>
+      <p><label><input name="sequential" type="checkbox" ${p.sequential?'checked':''}> Deploy to one server at a time</label></p>`, 'Save schedule');
+    if (data) await perform('Saving schedule…',()=>api('manage/'+c.id+'/policy',{...data,paused:!!data.paused,sequential:!!data.sequential}));
+  });
+  root.querySelectorAll('[data-rehearse]').forEach(b => b.onclick = async () => {
+    const c = eligible.find(c=>c.id===b.dataset.rehearse);
+    if (await ask('Check all destinations?', '<p>Checks certificate files and destination access. Tomcat receives the private key over SSH for a temporary keystore import. No services restart or scripts run.</p>', 'Rehearse'))
+      await perform('Checking deployment…',async()=>{await api('manage/'+c.id+'/batch',{ids:c.destinations.map(d=>d.id),rehearse:true});state.notice='Rehearsal passed. No live files were replaced.';});
+  });
   root.querySelectorAll('[data-batch]').forEach((b) => {
     const c = eligible.find((x) => x.id === b.dataset.batch);
     b.onclick = () => deploy(c, c.destinations);
@@ -1176,6 +1198,7 @@ function openDestinationModal(certId, initial = {}) {
           <div class="field"><label>Password</label><input type="password" id="dm-pass" placeholder="Enter password" /></div>
         </div>
       ` : ''}
+      <div class="field"><label>HTTPS health path (optional, requires TLS and HTTP 2xx)</label><input type="text" id="dm-health" placeholder="/health" /></div>
       <div class="field"><label>Verify TLS at (optional)</label><input type="text" id="dm-endpoint" placeholder="www.example.com:443" /></div>
       <div class="flex-row" style="margin-top:12px">
         <button class="btn btn-primary" id="dm-save">Save destination</button>
@@ -1238,6 +1261,7 @@ function openDestinationModal(certId, initial = {}) {
     if (initial.id && initial.kind === service) {
       if (!prof && service !== 'script') modal.querySelector('#dm-host').value = initial.host;
       modal.querySelector('#dm-target').value = initial.target;
+      modal.querySelector('#dm-health').value = initial.healthPath || '';
       modal.querySelector('#dm-endpoint').value = initial.endpoint || '';
     }
     const collect = () => ({
@@ -1249,6 +1273,7 @@ function openDestinationModal(certId, initial = {}) {
       target: document.getElementById('dm-target').value.trim(),
       user: (device || service==='rest') && !prof && modal.querySelector('#dm-pass').value ? 'api' : document.getElementById('dm-user')?.value.trim() || '',
       password: document.getElementById('dm-pass')?.value || '',
+      healthPath: document.getElementById('dm-health').value.trim(),
       endpoint: document.getElementById('dm-endpoint').value.trim(),
     });
 

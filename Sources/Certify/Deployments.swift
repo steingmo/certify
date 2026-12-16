@@ -191,6 +191,7 @@ struct DestinationSection: View {
                 }.id(editing)
             } else {
                 if !cert.destinations.isEmpty {
+                    DeploymentSchedule(cert: cert).id(cert.id)
                     HStack {
                         Button("Deploy all (\(cert.destinations.count))") { batch(cert.destinations) }
                         if !cert.failures.isEmpty { Button("Retry failed (\(cert.failures.count))") { batch(cert.failures) } }
@@ -225,6 +226,7 @@ private struct DestinationEditor: View {
     @State private var user = ""
     @State private var secret = ""
     @State private var profileID = ""
+    @State private var healthPath = ""
     @State private var endpoint = ""
     @State private var targets: [JSON] = []
     @State private var retryScript = false
@@ -235,6 +237,7 @@ private struct DestinationEditor: View {
         self.initial = initial
         self.close = close
         _profileID = State(initialValue: initial.string("profileId"))
+        _healthPath = State(initialValue: initial.string("healthPath"))
         _endpoint = State(initialValue: initial.string("endpoint"))
         _retryScript = State(initialValue: initial.flag("retryScript"))
         _kind = State(initialValue: initial["kind"] as? String ?? "sftp")
@@ -251,7 +254,7 @@ private struct DestinationEditor: View {
     private var address: String { profile?.string("host") ?? host }
     private var input: JSON {
         ["destinationId": initial.string("id"), "kind": service, "host": address, "target": target, "user": (devices[service] != nil || service == "rest") && !secret.isEmpty ? "api" : user,
-         "password": secret, "profileId": profileID, "endpoint": endpoint, "retryScript": retryScript]
+         "password": secret, "profileId": profileID, "endpoint": endpoint, "healthPath": healthPath, "retryScript": retryScript]
     }
     private func save() {
         library.perform("Saving destination…") {
@@ -354,6 +357,7 @@ private struct DestinationEditor: View {
             Text("Requires noninteractive SSH and a trusted host key." + (["nginx", "apache"].contains(service) ? " Certify tests and reloads the web server." : "")).foregroundStyle(.secondary)
         }
         FormInput("Verify TLS at", text: $endpoint, hint: "Optional · www.example.com:443")
+        FormInput("HTTPS health path", text: $healthPath, hint: "Optional · /health · requires TLS and HTTP 2xx")
         if service == "script" {
             Toggle("Allow automatic retry of this script after renewal", isOn: $retryScript)
         }
@@ -376,4 +380,49 @@ extension ISO8601DateFormatter {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+}
+
+private struct DeploymentSchedule: View {
+    @EnvironmentObject var library: Library
+    let cert: Certificate
+    @State private var start: String
+    @State private var end: String
+    @State private var paused: Bool
+    @State private var sequential: Bool
+    @State private var confirm = false
+    init(cert: Certificate) {
+        self.cert = cert
+        let policy = cert.data["policy"] as? JSON ?? [:]
+        _start = State(initialValue: policy.string("start"))
+        _end = State(initialValue: policy.string("end"))
+        _paused = State(initialValue: policy.flag("paused"))
+        _sequential = State(initialValue: policy.flag("sequential"))
+    }
+    var body: some View {
+        DisclosureGroup(paused ? "Automatic deployments paused" : "Deployment schedule · " + (start.isEmpty ? "Any time" : start + " – " + end)) {
+            Toggle("Pause automatic deployments and retries", isOn: $paused)
+            Toggle("Deploy to one server at a time", isOn: $sequential)
+            FormInput("Start", text: $start, hint: "23:00")
+            FormInput("End", text: $end, hint: "05:00")
+            Text("Daily, local time. Leave both blank for any time. Allow at least 15 minutes for a scheduled check. Renewal and manual deployments continue.").font(.caption)
+            Button("Save schedule") {
+                library.perform("Saving schedule…") {
+                    try await library.api("manage/" + cert.id + "/policy", ["start": start, "end": end, "paused": paused, "sequential": sequential])
+                    library.notice = "Deployment schedule saved."
+                }
+            }
+        }
+        Button("Rehearse deployment…") { confirm = true }
+            .alert("Check all destinations?", isPresented: $confirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Rehearse") {
+                    library.perform("Checking deployment…") {
+                        try await library.api("manage/" + cert.id + "/batch", ["ids": cert.destinations.map { $0.string("id") }, "rehearse": true])
+                        library.notice = "Rehearsal passed. No live files were replaced."
+                    }
+                }
+            } message: {
+                Text("Checks certificate files and destination access. Tomcat receives the private key over SSH for a temporary keystore import. No services restart or scripts run.")
+            }
+    }
 }

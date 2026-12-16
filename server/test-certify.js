@@ -1278,3 +1278,54 @@ test('Tomcat keystore destination validates paths, keeps secrets on stdin and ru
   await assert.rejects(integrations.send(tomcat, { password }, null, failing('The keystore password was incorrect'), auto), /incorrect/);
   await assert.rejects(integrations.send(tomcat, {}, null, ssh, auto), /saved credentials/);
 });
+
+test('maintenance window crosses midnight, excludes the end and respects pause', () => {
+  const policy = auto.deploymentPolicy({start:'23:00',end:'04:00'});
+  const at = h => new Date(2026,0,5,h);
+  assert(auto.allowed(policy,at(23)));
+  assert(auto.allowed(policy,at(3)));
+  assert(!auto.allowed(policy,at(4)));
+  assert(!auto.allowed({...policy,paused:true},at(2)));
+  assert.throws(()=>auto.deploymentPolicy({start:'25:00',end:'01:00'}));
+});
+
+test('queued deliveries resume sequentially without reissuing and rehearsal never activates SFTP', async t => {
+  const saved = auto.listCertificates();
+  t.after(()=>state.write('certificates.json',saved));
+  state.write('certificates.json',[]);
+  const folder = path.join(root,'schedule');
+  auto.writeCertFiles(folder,domains,key,pem);
+  const c = auto.addCertificate({...cert,folder,policy:{paused:true},destinations:['a','b'].map(id=>({id,host:id,kind:'sftp',target:'/srv'}))});
+  let busy=false;
+  const calls=[];
+  t.mock.method(delivery,'alert',async()=>{});
+  t.mock.method(delivery,'preflight',async()=>{});
+  t.mock.method(delivery,'deploy',async row=>{
+    assert(!busy);
+    busy=true;
+    await new Promise(resolve=>setTimeout(resolve,15));
+    calls.push(row.delivery.id);
+    busy=false;
+  });
+  await auto.rehearse(c,()=>{});
+  await auto.rollout(c,null,{automatic:true});
+  await auto.renewDue();
+  assert.deepEqual(calls,[]);
+  assert(auto.listCertificates()[0].destinations.every(d=>d.retry.queued));
+  auto.updateCertificate(c.id,{policy:{sequential:true}});
+  await auto.renewDue();
+  assert.deepEqual(calls,['a','b']);
+  assert(auto.listCertificates()[0].destinations.every(d=>!d.retry));
+});
+
+test('a failed application check cannot mark guarded activation as deployed', async t=>{
+  const folder=path.join(root,'guard');
+  auto.writeCertFiles(folder,domains,key,pem);
+  const c=auto.addCertificate({...cert,folder,destinations:[{id:'a',kind:'nginx',host:'linux',target:'/srv',endpoint:'example.org',healthPath:'/health'}]});
+  t.mock.method(delivery,'deploy',async (cert,api,run,verify)=>verify());
+  t.mock.method(delivery,'monitor',async()=>{});
+  t.mock.method(delivery,'application',async()=>{throw Error('HTTP 503');});
+  await assert.rejects(auto.rollout(c,null,{automatic:true}),/HTTP 503/);
+  const [d]=auto.listCertificates().find(v=>v.id===c.id).destinations;
+  assert(!d.fingerprint && !d.verified && d.retry.at);
+});

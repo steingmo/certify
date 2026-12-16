@@ -17,12 +17,12 @@ const sftpBin = () => platform.sshBinary('sftp');
 const sshOptions = ['-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=15'];
 const formats = ['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem'];
 
-function run(bin, args, input = '', capture = false) {
+function run(bin, args, input = '', capture = false, verify) {
   return new Promise((resolve, reject) => {
     const env = platform.isWin
       ? process.env
       : { HOME: process.env.HOME, PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK };
-    const child = spawn(bin, args, { timeout: 120000, stdio: ['pipe', capture ? 'pipe' : 'ignore', 'pipe'], env, windowsHide: true });
+    const child = spawn(bin, args, { timeout: verify ? 520000 : 120000, stdio: ['pipe', capture || verify ? 'pipe' : 'ignore', 'pipe'], env, windowsHide: true });
     let output = '';
     if (capture) child.stdout.on('data',chunk=>{ if (output.length < 4096) output += chunk.toString(); });
     let diagnostic = '';
@@ -37,8 +37,19 @@ function run(bin, args, input = '', capture = false) {
       ? new Error(path.basename(bin) + ' is unavailable. Install the CLI and make it available to Certify.')
       : err));
     child.stdin.on('error', reject);
-    child.stdin.end(input);
-    child.on('close', code => code === 0 ? resolve(capture ? output.trim() : undefined) : reject(new Error(path.basename(bin) + ' failed.' + (diagnostic || ' Check permissions, connection and target configuration.'))));
+    let verificationError, acknowledged = false;
+    if (verify) {
+      // Keep the rollback trap armed until the desktop verifies the live endpoint.
+      child.stdin.write(input);
+      const lines = require('node:readline').createInterface({ input: child.stdout });
+      lines.on('line', async line => {
+        if (line !== 'CERTIFY_READY' || acknowledged) return;
+        acknowledged = true;
+        try { await verify(); child.stdin.end('commit\n'); }
+        catch (error) { verificationError = error; child.stdin.end('rollback\n'); }
+      });
+    } else child.stdin.end(input);
+    child.on('close', code => code === 0 && (!verify || acknowledged && !verificationError) ? resolve(capture ? output.trim() : undefined) : reject(new Error((verificationError ? verificationError.message + ' ' : '') + path.basename(bin) + ' failed.' + (diagnostic || ' Check permissions, connection and target configuration.'))));
   });
 }
 
@@ -225,7 +236,37 @@ function activate(kind, target, suffix) {
   ].join('\n');
 }
 
-async function deploy(cert, auto, execute = run) {
+// Run a two-phase SSH activation. EOF, an invalid response or a negative
+// response exits with the original rollback trap still armed.
+function guarded(execute, verify) {
+  return (bin, args, input) => {
+    if (bin !== sshBin()) return execute(bin, args, input);
+    const script = args.at(-1);
+    const offset = script.lastIndexOf('trap - EXIT HUP INT TERM');
+    if (offset < script.indexOf('trap rollback EXIT') || offset < 0 || !script.includes('trap rollback EXIT')) throw new Error('Missing rollback guard.');
+    const gate = 'echo CERTIFY_READY\nIFS= read -r decision && test "$decision" = commit || exit 1\n';
+    return execute(bin, [...args.slice(0,-1), script.slice(0,offset) + gate + script.slice(offset)], input, false, verify);
+  };
+}
+
+function application(address, healthPath, expected) {
+  const { host, port } = endpoint(address);
+  return new Promise((resolve, reject) => {
+    const request = require('node:https').get({host, port, path:healthPath, agent:false, servername:host}, response => {
+      const fingerprint = response.socket.getPeerX509Certificate()?.fingerprint256;
+      response.destroy();
+      if (fingerprint !== expected) reject(new Error('The application served a different certificate.'));
+      else if (response.statusCode < 200 || response.statusCode >= 300) reject(new Error('Application health check returned HTTP ' + response.statusCode));
+      else resolve();
+    });
+    const timer = setTimeout(() => request.destroy(new Error('Application health check timed out.')), 10000);
+    request.on('close', () => clearTimeout(timer));
+    request.on('error', reject);
+  });
+}
+
+async function deploy(cert, auto, execute = run, verify) {
+  if (verify) execute = guarded(execute, verify);
   const { kind, host, target } = cert.delivery || {};
   if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Deployment requires a non-staging, active certificate and a saved destination.');
   validate(cert.delivery);
@@ -331,7 +372,7 @@ async function alert(auto, message, test = false) {
   if (errors.length) throw new Error(errors.join(', '));
 }
 
-module.exports = { preflight, activate, account, validate, deploy, monitor, endpoint, alert, isWinrm, usesLogin };
+module.exports = { guarded, application, preflight, activate, account, validate, deploy, monitor, endpoint, alert, isWinrm, usesLogin };
 
 async function discover(cert, dest, auto) {
   const { kind, host, user, password } = dest;

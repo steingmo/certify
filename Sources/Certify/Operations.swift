@@ -189,6 +189,17 @@ struct VersionHistory: View {
             if restored && cert.canDeploy { DeliveryButton(cert: cert, rows: cert.destinations, title: "Deploy restored certificate…") }
         }.alert("Restore previous certificate?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
+            if cert.canDeploy && !cert.destinations.isEmpty {
+                Button("Restore and deploy to all", role: .destructive) {
+                    library.perform("Restoring and deploying…") {
+                        try await library.api("manage/" + cert.id + "/rollback", ["id": selected.string("id"), "fingerprint": selected.string("fingerprint"), "before": cert.data.string("fingerprint")])
+                        versions = []
+                        restored = true
+                        try await library.api("manage/" + cert.id + "/batch", ["ids": cert.destinations.map { $0.string("id") }])
+                        library.notice = "Restored and deployed."
+                    }
+                }
+            }
             Button("Restore locally", role: .destructive) {
                 library.perform("Restoring files…") {
                     try await library.api("manage/" + cert.id + "/rollback", ["id": selected.string("id"), "fingerprint": selected.string("fingerprint"), "before": cert.data.string("fingerprint")])
@@ -197,7 +208,7 @@ struct VersionHistory: View {
                     library.notice = "Previous version restored. Review DNS names before deploying."
                 }
             }
-        } message: { Text("Current files will be backed up. Remote servers will stay unchanged.") }
+        } message: { Text("Current files will be backed up. Deploying sends the restored private key to all saved destinations immediately.") }
     }
 }
 

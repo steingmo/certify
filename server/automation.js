@@ -387,6 +387,10 @@ function configureDestination(cert, input, remove = false) {
       if (!kind || cert.env === 'staging' || cert.revoked) throw new Error('Choose a destination for an active production or imported certificate.');
       const next = { id, kind, host, target, endpoint: input.endpoint || '', retryScript: kind === 'script' && input.retryScript === true };
       if (next.endpoint) delivery.endpoint(next.endpoint);
+      next.healthPath = input.healthPath || '';
+      if (next.healthPath && (!next.endpoint || !/^\/(?!\/)[a-zA-Z0-9._~%/-]{0,255}$/.test(next.healthPath))) {
+        throw new Error('Enter a TLS address and a path such as /health without a query.');
+      }
       if (input.profileId) {
         const profile = state.profiles().find(p => p.id === input.profileId && p.host === host && p.kind === kind);
         if (!profile) throw new Error('Select a valid server profile.');
@@ -394,7 +398,7 @@ function configureDestination(cert, input, remove = false) {
       }
       if (previous && previous.kind === kind && previous.host === host && previous.target === target) {
         Object.assign(next, { lastRun: previous.lastRun, fingerprint: previous.fingerprint });
-        if ((previous.endpoint || '') === next.endpoint) {
+        if ((previous.endpoint || '') === next.endpoint && (previous.healthPath || '') === next.healthPath) {
           Object.assign(next, { verified: previous.verified, checkedAt: previous.checkedAt, error: previous.error });
           if (kind !== 'script' || next.retryScript) next.retry = previous.retry;
         }
@@ -432,9 +436,51 @@ function locked(cert, work) {
   });
 }
 
-async function checkEndpoint(address, fingerprint, attempts = 1) {
+function deploymentPolicy(input) {
+  const { start = '', end = '' } = input;
+  if ((start || end) && (start === end || ![start,end].every(t => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t)))) {
+    throw new Error('Use two different 24-hour times or leave both blank.');
+  }
+  return { start, end, paused: input.paused === true, sequential: input.sequential === true };
+}
+
+function allowed(policy, now = new Date()) {
+  if (!policy) return true;
+  if (policy.paused) return false;
+  if (!policy.start) return true;
+  const time = [now.getHours(),now.getMinutes()].map(n => String(n).padStart(2,'0')).join(':');
+  return policy.start < policy.end ? time >= policy.start && time < policy.end : time >= policy.start || time < policy.end;
+}
+
+async function rehearse(cert, log) {
+  const plan = preview(cert);
+  if (plan.blockers.length) throw new Error(plan.blockers.join(' '));
+  const errors = [];
+  for (const dest of destinations(cert)) {
+    const name = dest.host || dest.target;
+    log('Checking ' + name);
+    try {
+      const warnings = plan.items.find(i => i.id === dest.id).warnings.filter(w => !w.startsWith('Last attempt failed'));
+      if (warnings.length) throw new Error(warnings.join(' '));
+      if (dest.kind === 'tomcat') {
+        await delivery.deploy({...cert,delivery:{...dest,rehearsal:true}}, module.exports);
+      } else await delivery.preflight(cert,{...dest,destinationId:dest.id},module.exports);
+      record(cert.id,'Rehearsal · ' + name);
+    } catch (err) {
+      errors.push(name + ' — ' + friendlyError(err));
+      record(cert.id,'Rehearsal · ' + name, friendlyError(err));
+    }
+  }
+  if (errors.length) throw new Error(errors.join(' · '));
+}
+
+async function checkEndpoint(address, fingerprint, attempts = 1, healthPath) {
   for (let i = 1; ; i++) {
-    try { return await delivery.monitor(address, fingerprint); }
+    try {
+      const result = await delivery.monitor(address, fingerprint);
+      if (healthPath) await delivery.application(address, healthPath, fingerprint);
+      return result;
+    }
     catch (err) {
       if (i >= attempts) throw err;
       await sleep(2000 * i);
@@ -450,12 +496,20 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
   const fingerprint = certificateInfo(cert)?.fingerprint;
   if (!fingerprint) throw new Error('Certificate is missing.');
   const errors = [];
-  const concurrency = Math.min(4, selected.length);
+  const concurrency = cert.policy?.sequential ? 1 : Math.min(4, selected.length);
+  let queued = 0;
   let cursor = 0;
   async function worker() {
     while (cursor < selected.length) {
       const dest = selected[cursor++];
       const name = (dest.host || dest.target || dest.kind) + (dest.host && dest.target ? ' · ' + dest.target : '');
+      if (automatic && !verify && !allowed(cert.policy)) {
+        dest.retry = { ...dest.retry, at:new Date().toISOString(), fingerprint, queued:true };
+        queued++;
+        record(cert.id, 'Deployment queued · ' + name, null, deliveryFields(rows));
+        log('Queued ' + name);
+        continue;
+      }
       const next = { ...dest, verified: null };
       const onlyCheck = verify || (retry && dest.fingerprint === fingerprint && dest.endpoint);
       const entry = {domain:cert.domains[0],host:dest.host || 'Local',target:dest.target,kind:dest.kind,
@@ -465,19 +519,22 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
       log((onlyCheck ? 'Checking ' : 'Deploying to ') + name);
       try {
         if (certificateInfo(cert)?.fingerprint !== fingerprint) throw new Error('Certificate changed during deployment.');
-        if (!onlyCheck) {
-          await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]),
-            () => delivery.deploy({ ...cert, delivery: dest }, module.exports), 120000);
-          next.lastRun = new Date().toISOString();
-          next.fingerprint = fingerprint;
-        }
-        if (dest.endpoint) {
+        const check = async () => {
           log('Checking TLS at ' + dest.endpoint);
-          // Tomcat needs time to start its connectors after a restart.
-          await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : dest.kind === 'tomcat' ? 10 : 3);
-          next.verified = fingerprint;
+          await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : dest.kind === 'tomcat' ? 8 : 3, dest.healthPath);
           next.checkedAt = new Date().toISOString();
-        } else if (onlyCheck) throw new Error('Set a TLS address first.');
+        };
+        if (!onlyCheck) {
+          const guard = dest.endpoint && ['tomcat','nginx','apache','haproxy','docker','qnap'].includes(dest.kind);
+          await state.exclusive('destination:' + JSON.stringify([dest.host, dest.target]), async () => {
+            await delivery.deploy({ ...cert, delivery: dest }, module.exports, undefined, guard ? check : undefined);
+            next.lastRun = new Date().toISOString();
+            next.fingerprint = fingerprint;
+            if (dest.endpoint && !guard) await check();
+          }, 120000);
+        } else if (dest.endpoint) await check();
+        else throw new Error('Set a TLS address first.');
+        if (dest.endpoint) next.verified = fingerprint;
         next.error = null;
         next.retry = null;
       } catch (err) {
@@ -495,6 +552,7 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
     }
   }
   await Promise.all(Array.from({ length: concurrency }, worker));
+  if (queued) syncScheduler();
   if (errors.length) throw new Error(errors.join(' · '));
 }
 
@@ -679,10 +737,10 @@ async function scheduled(cert, daily, log, results, messages) {
   } else {
     if (cert.pfx && retryDue(cert.exportRetry, info)) messages.push(attemptExport(cert, true) || 'PFX export recovered.');
     const ids = destinations(cert).filter(d => retryDue(d.retry, info)).map(d => d.id);
-    if (ids.length) {
+    if (ids.length && allowed(cert.policy)) {
       try {
         await rollout(cert, ids, { automatic: true, retry: true, log });
-        messages.push('Recovered ' + ids.length + ' failed deliveries.');
+        messages.push('Completed ' + ids.length + ' scheduled deliveries.');
       } catch (err) { messages.push(friendlyError(err)); }
     }
     if (daily) {
@@ -770,7 +828,7 @@ async function syncSchedulerAsync() {
 }
 
 module.exports = {
-  DATA_DIR, schedulerWanted, renewal, renewalWanted, attemptExport, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
+  deploymentPolicy, allowed, rehearse, DATA_DIR, schedulerWanted, renewal, renewalWanted, attemptExport, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
   normalizeCa,
   caLabel,

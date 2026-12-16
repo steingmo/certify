@@ -208,6 +208,7 @@ keytool -importkeystore -noprompt -srcalias "$alias" -destalias "$alias" -srckey
   -deststorepass:file "$tmp/storepass" -destkeypass:file "$tmp/storepass" >/dev/null 2>&1 || fail 'keytool could not import the certificate'
 keytool -exportcert -alias "$alias" -keystore "$tmp/next" -storetype "$type" -storepass:file "$tmp/storepass" > "$tmp/leaf" 2>/dev/null
 test "$(sha256sum "$tmp/leaf" | cut -d' ' -f1)" = '${fingerprint}' || fail 'The updated keystore does not contain the new certificate'
+${deploy === 'rehearse' ? 'exit 0' : ''}
 running() { pgrep -f 'catalina[.]base=/*${quoted}( |$)' >/dev/null 2>&1; }
 restart() {
   $SUDO "$home/bin/shutdown.sh" </dev/null >/dev/null 2>&1 || true
@@ -219,7 +220,7 @@ rollback() {
   trap - EXIT HUP INT TERM
   set +e
   if $SUDO tee "$store" < "$tmp/original" >/dev/null; then
-    if running || restart; then echo 'Previous files restored' >&2; else echo 'Rollback needs attention' >&2; fi
+    if restart; then echo 'Previous files restored' >&2; else echo 'Rollback needs attention' >&2; fi
   else echo 'Rollback needs attention' >&2; fi
   rm -rf "$tmp"
   exit 1
@@ -246,7 +247,7 @@ async function tomcat(dest,login,f,ssh,auto) {
     input.push(pass,auto.buildPfx(f.key,f.full,pass,t.alias));
     fingerprint=new crypto.X509Certificate(f.cert).fingerprint256.replaceAll(':','').toLowerCase();
   }
-  await ssh(dest.host,tomcatScript(t,!!f,fingerprint),input.map(v=>Buffer.from(v).toString('base64')).join('\n')+'\n');
+  await ssh(dest.host,tomcatScript(t,dest.rehearsal && f ? 'rehearse' : !!f,fingerprint),input.map(v=>Buffer.from(v).toString('base64')).join('\n')+'\n');
 }
 
 // Paths are validated before interpolation. Payloads use SSH stdin, never arguments.

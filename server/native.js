@@ -74,7 +74,8 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
     const { ids, verify } = req.body;
     if (!cert || !Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw new Error('Choose destinations.');
     res.json({ jobId: startJob(log => auto.locked(cert, async current => {
-      await auto.rollout(current, ids, { verify: verify === true, log });
+      if (req.body.rehearse === true) await auto.rehearse(current, log);
+      else await auto.rollout(current, ids, { verify: verify === true, log });
       return { ok: true };
     })) });
   });
@@ -132,6 +133,10 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
       cert = current;
       switch (action) {
         case 'discover': return res.json({ targets: await delivery.discover(cert, input, auto) });
+        case 'policy':
+          auto.record(id, 'Updated deployment schedule', null, { policy: auto.deploymentPolicy(input) });
+          auto.syncScheduler();
+          break;
         case 'versions': return res.json({ versions: ops.versions(auto, cert) });
         case 'rollback': ops.rollback(auto, cert, input); break;
         case 'replacement': return res.json(files.replaceImported(auto, cert, input));

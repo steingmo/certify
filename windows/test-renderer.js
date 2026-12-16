@@ -99,6 +99,13 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.keyboard.press('Escape');
   await page.waitForSelector('#modal-backdrop', { state: 'hidden' });
   await click('[data-page="deployments"]');
+  await click('[data-policy="0"]');
+  await page.check('#question [name=sequential]');
+  await page.fill('#question [name=start]', '23:00');
+  await page.keyboard.press('Escape');
+  await click('[data-rehearse="0"]');
+  assert.match(await page.innerText('#question'), /temporary keystore/);
+  await page.keyboard.press('Escape');
   await click('[data-batch="0"]');
   assert.match(await page.innerText('#question'), /test.example.org[\s\S]*First deployment[\s\S]*saved login/);
   assert(await page.isEnabled('#question button[value=accept]'));
