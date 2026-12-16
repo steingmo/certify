@@ -76,6 +76,12 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   or earlier when the CA's ARI window says so, posts a notification via
   `osascript`, exits. The agent runs every 15 minutes; the lifetime check
   runs once a day, a reached ARI moment or a due retry on any run.
+  `syncScheduler()` (called on server start and when certificates
+  change) installs
+  `~/Library/LaunchAgents/com.steingrimosa.certify.renew.plist` — daily
+  03:17 + RunAtLoad, pointing at `process.execPath` and this `server.js` —
+  while renewal, monitoring or warnings are enabled, and leaves an unchanged,
+  loaded agent alone so an in-flight renewal isn't killed.
 - `renewal.js` (4.3): ARI (RFC 9773) — `certIdentifier()` builds the
   `<AKI keyid>.<serial>` ID, `refresh()` stores the window plus a random
   moment inside it on the certificate (`ari`) and honours Retry-After;
@@ -90,12 +96,7 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   `adcs-<certId>`, a request awaiting approval is kept as `adcsPending`
   with its key in `<data>/adcs/renew-<certId>/` and retrieved daily.
 - Deployment preview (`manage/:id/preview`) checks names, chain, key and
-  saved logins locally and never contacts a destination. `syncScheduler()` (called on
-  server start and when certificates change) installs
-  `~/Library/LaunchAgents/com.steingrimosa.certify.renew.plist` — daily
-  03:17 + RunAtLoad, pointing at `process.execPath` and this `server.js` —
-  while renewal, monitoring or warnings are enabled, and leaves an unchanged,
-  loaded agent alone so an in-flight renewal isn't killed.
+  saved logins locally and never contacts a destination.
 - `node server/test-providers.js` checks provider request shapes against a
   mocked fetch. No provider can be tested live without real credentials —
   test new providers with a Staging certificate.
