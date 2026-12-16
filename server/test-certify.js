@@ -1235,3 +1235,46 @@ test('AD CS certificates renew automatically with a stored login, including mana
   assert.equal(auto.listCertificates()[0].autoRenew, false);
   assert.equal(secrets.has('adcs-' + c.id), false);
 });
+
+test('Tomcat keystore destination validates paths, keeps secrets on stdin and runs only allowed sudo commands', async t => {
+  const tomcat = { kind: 'tomcat', host: 'sos@np01.example.org', target: '/var/local/apache-tomcat-8.0.21/conf/fo-np.jks' };
+  delivery.validate(tomcat);
+  assert.deepEqual(integrations.tomcatTarget(tomcat.target), { store: '/var/local/apache-tomcat-8.0.21/conf/fo-np.jks', alias: 'tomcat', home: '/var/local/apache-tomcat-8.0.21', type: 'JKS' });
+  assert.equal(integrations.tomcatTarget('/opt/tomcat/conf/site.p12#web-01').type, 'PKCS12');
+  assert.equal(integrations.tomcatTarget('/opt/tomcat/conf/site.p12#web-01').alias, 'web-01');
+  for (const target of ['/opt/tomcat/keystore.jks', '/opt/tomcat/conf/site.pem', '/opt/tomcat/conf/../x.jks', "/opt/tomcat/conf/a'b.jks",
+    '/opt/tomcat/conf/a.jks#bad alias', '/opt/tomcat/conf/a.jks#x#y', 'relative/conf/a.jks'])
+    assert.throws(() => delivery.validate({ ...tomcat, target }), /Tomcat|Check/, target);
+  assert.equal(delivery.usesLogin('tomcat'), true);
+  const password = 'keystore-secret-42';
+  const calls = [];
+  const ssh = async (host, script, input) => { calls.push({ host, script, input }); };
+  await integrations.send(tomcat, { password }, null, ssh, auto);
+  await integrations.send(tomcat, { password }, files42, ssh, auto);
+  for (const { host, script } of calls) {
+    assert.equal(host, tomcat.host);
+    execFileSync('/bin/sh', ['-n'], { input: script });
+    assert(!script.includes(password) && !script.includes('PRIVATE KEY'));
+  }
+  // Non-root logins need sudo for exactly these four commands; the connection test only reads.
+  const sudo = script => [...new Set(script.match(/\$SUDO [^ ]+/g))].sort();
+  assert.deepEqual(sudo(calls[0].script), ['$SUDO cat']);
+  assert.deepEqual(sudo(calls[1].script), ['$SUDO "$home/bin/shutdown.sh"', '$SUDO "$home/bin/startup.sh"', '$SUDO cat', '$SUDO tee']);
+  const [check, deploy] = calls.map(c => c.input.trim().split('\n').map(v => Buffer.from(v, 'base64')));
+  assert.equal(check.length, 1);
+  assert.equal(check[0].toString(), password);
+  assert.equal(deploy.length, 3);
+  assert.equal(deploy[0].toString(), password);
+  // The PKCS#12 arrives as binary (3DES for old Java 8) and holds the new key under the alias.
+  const forge = require('node-forge');
+  const p12 = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(deploy[2].toString('binary')), deploy[1].toString());
+  const bag = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag][0];
+  assert.equal(bag.attributes.friendlyName[0], 'tomcat');
+  assert.match(calls[1].script, new RegExp(new crypto.X509Certificate(pem).fingerprint256.replaceAll(':', '').toLowerCase()));
+  assert.doesNotMatch(calls[0].script, /importkeystore|startup\.sh" <\/dev\/null/);
+  // Deployment errors from the script reach the UI; other remote output does not.
+  t.mock.method(delivery, 'validate', () => {});
+  const failing = (message) => async () => { throw new Error('ssh failed. ' + message); };
+  await assert.rejects(integrations.send(tomcat, { password }, null, failing('The keystore password was incorrect'), auto), /incorrect/);
+  await assert.rejects(integrations.send(tomcat, {}, null, ssh, auto), /saved credentials/);
+});

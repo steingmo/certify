@@ -29,7 +29,7 @@ function run(bin, args, input = '', capture = false) {
     const base = path.basename(bin).toLowerCase();
     child.stderr.on('data', chunk => {
       if (!['ssh', 'sftp', 'ssh.exe', 'sftp.exe'].includes(base)) return;
-      const allowed = /permission denied|host key verification failed|connection (refused|timed out)|could not resolve hostname|no such file|configuration file .* test failed|syntax error|previous files restored|rollback needs attention|a password is required/ig;
+      const allowed = /permission denied|host key verification failed|connection (refused|timed out)|could not resolve hostname|no such file|configuration file .* test failed|syntax error|previous files restored|rollback needs attention|a password is required|keytool was not found[^\n]*|tomcat (?:bin|did not)[^\n]*|sudo is not allowed without a password for: [^\n]*|the keystore (?:could not|password was incorrect)[^\n]*|keytool could not import[^\n]*|the updated keystore does not contain[^\n]*/ig;
       const messages = chunk.toString().replace(/configuration file .* test failed/ig, 'configuration file test failed').match(allowed);
       if (messages) diagnostic = (diagnostic + ' ' + messages.join('. ')).slice(-300);
     });

@@ -1492,7 +1492,7 @@ function renderServers(root) {
     if (device || spec) host.placeholder=spec?.hint || device[1];
     host.closest('.field').querySelector('label').textContent=spec?.host || device?.[0] || 'Host / login';
     const user=root.querySelector('#s-user');
-    user.closest('.field').hidden=!!device || k==='rest';
+    user.closest('.field').hidden=!!device || k==='rest' || (!!spec && !spec.user);
     user.closest('.field').querySelector('label').textContent=spec?.user || 'Username';
     user.placeholder=spec?.user || 'Enter username';
     root.querySelector('#s-note').textContent=spec?.note || device?.[5] || '';

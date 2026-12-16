@@ -473,7 +473,8 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
         }
         if (dest.endpoint) {
           log('Checking TLS at ' + dest.endpoint);
-          await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : 3);
+          // Tomcat needs time to start its connectors after a restart.
+          await checkEndpoint(dest.endpoint, fingerprint, onlyCheck ? 1 : dest.kind === 'tomcat' ? 10 : 3);
           next.verified = fingerprint;
           next.checkedAt = new Date().toISOString();
         } else if (onlyCheck) throw new Error('Set a TLS address first.');

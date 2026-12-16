@@ -73,5 +73,11 @@
     "target":"Resource path", "example":"/api/certificates/web",
     "secret":"Bearer token",
     "note":"Only use an endpoint you trust with private keys. Tests with GET. Sends PUT JSON containing certificate, chain, fullchain and privateKey in PEM format. Return HTTP 204 or HTTP 200 with JSON and success set to true."
+  },
+  "tomcat": {
+    "name":"Apache Tomcat (Java keystore)", "host":"SSH login", "hint":"admin@server.example.com",
+    "target":"Keystore file (optional #alias)", "example":"/opt/tomcat/conf/keystore.jks#tomcat",
+    "secret":"Keystore password",
+    "note":"Replaces the key entry (alias tomcat unless you add #alias) in an existing JKS or PKCS12 keystore in Tomcat's conf folder, then restarts Tomcat with bin/shutdown.sh and bin/startup.sh. Restores the previous keystore if anything fails. Needs SSH key login and keytool on the server. A non-root login also needs passwordless sudo for cat, tee, shutdown.sh and startup.sh; the connection test reports what is missing."
   }
 }

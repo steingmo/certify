@@ -39,6 +39,7 @@ function validate({kind, host, target}) {
     if (kind==='traefik' && !(safePath(target) && /^\/.+\/[^/]+\.ya?ml$/.test(target))) bad();
     if (kind==='docker' && !(/^[a-z0-9][\w.-]*:\/[^:]+$/i.test(target) && safePath(target.split(':')[1]))) bad();
     if (kind==='plesk' && !(dns(target.split('/')[0]) && /^[^/]+\/[a-z0-9_][a-z0-9_. -]*$/i.test(target))) bad();
+    if (kind==='tomcat') tomcatTarget(target,bad);
   }
 }
 
@@ -158,6 +159,96 @@ async function commandLine({kind,host,target},f,auto,execute) {
   } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
 }
 
+/**
+ * Tomcat target: "<home>/conf/<keystore>[#alias]". The Tomcat home is the
+ * parent of conf, so bin/shutdown.sh and bin/startup.sh sit next to it.
+ */
+function tomcatTarget(target,bad=()=>{throw new Error('Check the Tomcat keystore path.');}) {
+  const [store,alias='tomcat',...rest]=target.split('#');
+  const match=/^(\/.+)\/conf\/[^/]+\.(jks|keystore|p12|pfx)$/i.exec(store);
+  if (rest.length || !safePath(store) || !match || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(alias)) bad();
+  return {store,alias,home:match[1],type:/\.(p12|pfx)$/i.test(store)?'PKCS12':'JKS'};
+}
+
+// Runs over SSH as the login user. Root needs nothing else; any other user
+// needs passwordless sudo for exactly: cat <store>, tee <store>,
+// <home>/bin/shutdown.sh and <home>/bin/startup.sh. keytool runs unprivileged
+// on private copies in a temporary folder. Secrets arrive on stdin.
+function tomcatScript({store,alias,home,type},deploy,fingerprint='') {
+  const quoted=home.replace(/\./g,'\\.').replace(/^\//,'');
+  return `set -eu
+umask 077
+store='${store}'
+home='${home}'
+alias='${alias}'
+type='${type}'
+if test "$(id -u)" = 0; then SUDO=; else SUDO='sudo -n'; fi
+fail() { echo "$1" >&2; exit 1; }
+command -v keytool >/dev/null || fail 'keytool was not found on the server PATH'
+test -x "$home/bin/startup.sh" && test -x "$home/bin/shutdown.sh" || fail 'Tomcat bin/startup.sh and bin/shutdown.sh were not found'
+if test -n "$SUDO"; then
+  for c in "cat $store" "tee $store" "$home/bin/shutdown.sh" "$home/bin/startup.sh"; do
+    sudo -n -l $c >/dev/null 2>&1 || fail "sudo is not allowed without a password for: $c"
+  done
+fi
+tmp=$(mktemp -d /tmp/certify.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+IFS= read -r data
+printf %s "$data" | base64 -d > "$tmp/storepass"
+$SUDO cat "$store" > "$tmp/original" || fail 'The keystore could not be read'
+keytool -list -keystore "$tmp/original" -storetype "$type" -storepass:file "$tmp/storepass" -alias "$alias" >/dev/null 2>&1 ||
+  fail "The keystore password was incorrect or alias $alias does not exist"
+${deploy ? `IFS= read -r data
+printf %s "$data" | base64 -d > "$tmp/srcpass"
+IFS= read -r data
+printf %s "$data" | base64 -d > "$tmp/p12"
+cp "$tmp/original" "$tmp/next"
+keytool -importkeystore -noprompt -srcalias "$alias" -destalias "$alias" -srckeystore "$tmp/p12" -srcstoretype PKCS12 \
+  -srcstorepass:file "$tmp/srcpass" -destkeystore "$tmp/next" -deststoretype "$type" \
+  -deststorepass:file "$tmp/storepass" -destkeypass:file "$tmp/storepass" >/dev/null 2>&1 || fail 'keytool could not import the certificate'
+keytool -exportcert -alias "$alias" -keystore "$tmp/next" -storetype "$type" -storepass:file "$tmp/storepass" > "$tmp/leaf" 2>/dev/null
+test "$(sha256sum "$tmp/leaf" | cut -d' ' -f1)" = '${fingerprint}' || fail 'The updated keystore does not contain the new certificate'
+running() { pgrep -f 'catalina[.]base=/*${quoted}( |$)' >/dev/null 2>&1; }
+restart() {
+  $SUDO "$home/bin/shutdown.sh" </dev/null >/dev/null 2>&1 || true
+  i=0; while running; do i=$((i+1)); test $i -le 60 || return 2; sleep 1; done
+  $SUDO "$home/bin/startup.sh" </dev/null >/dev/null 2>&1 || return 3
+  i=0; until running; do i=$((i+1)); test $i -le 30 || return 3; sleep 1; done
+}
+rollback() {
+  trap - EXIT HUP INT TERM
+  set +e
+  if $SUDO tee "$store" < "$tmp/original" >/dev/null; then
+    if running || restart; then echo 'Previous files restored' >&2; else echo 'Rollback needs attention' >&2; fi
+  else echo 'Rollback needs attention' >&2; fi
+  rm -rf "$tmp"
+  exit 1
+}
+trap rollback EXIT HUP INT TERM
+$SUDO tee "$store" < "$tmp/next" >/dev/null
+set +e
+restart
+code=$?
+set -e
+test $code = 2 && fail 'Tomcat did not stop within 60 seconds'
+test $code = 0 || fail 'Tomcat did not start'
+trap - EXIT HUP INT TERM
+rm -rf "$tmp"` : ''}`;
+}
+
+async function tomcat(dest,login,f,ssh,auto) {
+  const t=tomcatTarget(dest.target);
+  const input=[login.password];
+  let fingerprint='';
+  if (f) {
+    const pass=crypto.randomBytes(24).toString('hex');
+    // buildPfx uses 3DES/SHA1, which keytool from old Java 8 releases can read.
+    input.push(pass,auto.buildPfx(f.key,f.full,pass,t.alias));
+    fingerprint=new crypto.X509Certificate(f.cert).fingerprint256.replaceAll(':','').toLowerCase();
+  }
+  await ssh(dest.host,tomcatScript(t,!!f,fingerprint),input.map(v=>Buffer.from(v).toString('base64')).join('\n')+'\n');
+}
+
 // Paths are validated before interpolation. Payloads use SSH stdin, never arguments.
 function plan({kind,target}) {
   if (kind==='proxmox') return {
@@ -268,7 +359,8 @@ async function send(dest,login,files,ssh,auto,execute) {
     await winrm.runPowerShell(host,login,kind==='exchange'?exchangeScript:gatewayScript,JSON.stringify(input));
   } else if (httpsKinds.includes(kind)) await web(dest,login,f);
   else if (cli.includes(kind)) await commandLine(dest,f,auto,execute);
+  else if (kind==='tomcat') await tomcat(dest,login,f,ssh,auto);
   else await remote(dest,f,ssh);
 }
 
-module.exports={has,needsLogin,samples,validate,send};
+module.exports={has,needsLogin,samples,validate,send,tomcatTarget,tomcatScript};

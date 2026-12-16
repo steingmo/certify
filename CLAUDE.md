@@ -49,6 +49,10 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   server modules to `build.sh` and `release.sh`.
 - `native.js` registers desktop-only endpoints. `files.js` handles backups
   and conversions. `delivery.js` handles deployments, TLS checks and alerts.
+- The `tomcat` destination (4.3.1) updates a JKS/PKCS12 keystore over SSH
+  with `keytool`, restarts Tomcat via `bin/shutdown.sh`/`startup.sh` and
+  restores the old keystore on failure. Non-root logins use `sudo -n` for
+  only `cat`/`tee` on the keystore and the two scripts.
 - `extra-dns.js` provides eight additional DNS adapters. Five call the Go
   helper in `dns-helper/` with a single JSON request on stdin.
 - Production files use the domain folder. New staging writes use a separate
