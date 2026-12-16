@@ -15,16 +15,29 @@ test('Windows inventory, import, requests and navigation', async t => {
   const specs = require('../server/destinations.json');
   await page.addInitScript(integrations => {
     const data = { integrations, team:{addresses:['127.0.0.1'],rows:[{id:'a',domain:'example.org',host:'linux',target:'/srv',kind:'nginx',endpoint:'example.org',status:'Failed'}]}, certificates: [], providers: [{ id: 'id', name: 'My DNS' }], types: [], profiles: [] };
+    window.testData = data;
     window.certify = {
       getConfig: async () => ({ version: 'test' }), setTraySummary() {}, onProgress() {},
       chooseFile: async () => 'test.pfx',
       request: async (route, body) => {
+        window.calls = [...(window.calls || []), [route, body]];
+        if (route.startsWith('acme-profiles')) return { data: { profiles: [{ name: 'classic' }, { name: 'shortlived' }] } };
+        if (route.endsWith('/preview')) {
+          const cert = data.certificates.find(c => route.includes('/' + c.id + '/'));
+          return { data: { blockers: cert.blocked ? ['The certificate has expired.'] : [], ready: false, items: cert.destinations.filter(d => body.ids.includes(d.id)).map(d =>
+            ({ ...d, change: 'First deployment', effect: 'Uploads the four PEM files over SFTP.', verify: 'No live TLS check is configured.', warnings: ['The saved login for this destination is missing.'] })) } };
+        }
+        if (route.endsWith('/annotate')) { Object.assign(data.certificates.find(c => route.includes('/' + c.id + '/')), { tags: body.tags.split(',').map(t => t.trim()), notes: body.notes }); return { data: { ok: true } }; }
         if (route === 'tools' && body.action === 'import') {
           if (body.password !== 'test') return { error: 'Try again' };
           data.certificates = ['example.com', 'portal.example.org', 'shop.example.com', 'internal.example.com'].map((name,i) =>
             ({ id: String(i), domains: [name], env: i === 0 ? 'imported' : 'production', autoRenew: i === 2,
               destinations: i === 0 ? [{ id: 'srv', kind: 'sftp', host: 'test.example.org', target: '/srv' }] : [],
               notAfter: new Date(Date.now() + [4, 20, 85, 125][i] * 86400000).toISOString() }));
+          Object.assign(data.certificates[2], { tags: ['Customer A'], notes: 'Owned by the web team', renewAt: new Date(Date.now() + 9 * 86400000).toISOString(),
+            renewSource: 'ari', renewalWindow: { start: new Date().toISOString(), end: new Date(Date.now() + 86400000).toISOString(), explanationURL: '' },
+            renewRetry: { count: 2, at: new Date(Date.now() + 7200000).toISOString() }, profile: 'shortlived' });
+          Object.assign(data.certificates[3], { ca: 'adcs', env: 'imported', autoRenew: true, adcs: { host: 'ca.example.org', ca: 'Example CA', template: 'WebServer' }, adcsPending: { requestId: 41 } });
           return { data: {} };
         }
         return { data };
@@ -52,6 +65,29 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.keyboard.type('portal');
   assert.equal(await page.locator('[data-cert]').count(), 1);
   assert.equal(await page.inputValue('#dash-search'), 'portal');
+  await page.fill('#dash-search', 'web team');
+  assert.equal(await page.locator('[data-cert]').count(), 1, 'notes are searchable');
+  assert.match(await page.innerText('[data-cert="2"]'), /Customer A/);
+  await page.fill('#dash-search', '');
+  await click('[data-cert="2"]');
+  await click('[data-mtab="automation"]');
+  await page.waitForFunction(() => document.querySelectorAll('#m-profile option').length === 3);
+  assert.equal(await page.inputValue('#m-profile'), 'shortlived');
+  assert.match(await page.innerText('#m-profile-hint'), /Six-day/);
+  assert.match(await page.innerText('.renewal-plan'), /renewal window suggested by the certificate authority[\s\S]*Retry 2 of 5/);
+  await click('[data-mtab="details"]');
+  await page.fill('#m-tags', 'Customer B, prod');
+  await click('#m-save-notes');
+  await page.waitForFunction(() => window.calls.some(([r]) => r.endsWith('/annotate')));
+  await click('#m-close');
+  await click('[data-cert="3"]');
+  await click('[data-mtab="automation"]');
+  assert.equal(await page.inputValue('#m-adcs-host'), 'ca.example.org');
+  assert(await page.isHidden('#m-provider'));
+  assert.match(await page.innerText('.renewal-plan'), /#41 awaits approval/);
+  await click('#m-close');
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('portal');
   await click('[data-filter="auto"]');
   await click('#clear-filter');
   assert.equal(await page.locator('[data-cert]').count(), 4);
@@ -64,11 +100,20 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.waitForSelector('#modal-backdrop', { state: 'hidden' });
   await click('[data-page="deployments"]');
   await click('[data-batch="0"]');
-  assert.match(await page.innerText('#question'), /test.example.org/);
+  assert.match(await page.innerText('#question'), /test.example.org[\s\S]*First deployment[\s\S]*saved login/);
+  assert(await page.isEnabled('#question button[value=accept]'));
   await page.keyboard.press('Escape');
+  await page.evaluate(() => { window.testData.certificates[0].blocked = true; });
+  await click('[data-batch="0"]');
+  assert.match(await page.innerText('#question'), /has expired/);
+  assert(await page.isDisabled('#question button[value=accept]'));
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => { window.testData.certificates[0].blocked = false; });
   await click('[data-page="dashboard"]');
   await click('#btn-new-cert');
   await page.fill('#req-email', 'me@example.com');
+  await page.waitForFunction(() => document.querySelectorAll('#req-profile option').length === 3);
+  await page.selectOption('#req-profile', 'shortlived');
   assert(await page.isDisabled('#req-autorenew'));
   await page.selectOption('#req-provider', 'id');
   assert(await page.isChecked('#req-autorenew'));
@@ -100,6 +145,7 @@ test('Windows inventory, import, requests and navigation', async t => {
   await page.keyboard.press('Escape');
   await click('[data-team="1"]');
   assert.equal(await page.getAttribute('#ca-password','type'),'password');
+  assert(await page.isChecked('#ca-renew'));
   await click('[data-team="2"]');
   assert.equal(await page.inputValue('#bind'),'127.0.0.1');
   await page.selectOption('#role','Operator');

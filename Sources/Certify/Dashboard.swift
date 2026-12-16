@@ -113,7 +113,7 @@ enum InventoryFilter: String, CaseIterable {
 extension Certificate {
     var originLabel: String {
         switch data.string("env") {
-        case "imported": return "Imported"
+        case "imported": return data.string("ca") == "adcs" ? "Microsoft AD CS" : "Imported"
         case "staging": return "Staging"
         default: return data.string("ca") == "zerossl" ? "ZeroSSL" : "Let’s Encrypt"
         }
@@ -123,7 +123,7 @@ extension Certificate {
         return provider.isEmpty || provider == "Manual" ? originLabel : originLabel + " · " + provider
     }
     func matches(_ query: String) -> Bool {
-        query.isEmpty || (domains + [inventoryLabel, data.string("env"), data.string("provider"), data.string("ca")])
+        query.isEmpty || (domains + tags + [inventoryLabel, data.string("env"), data.string("provider"), data.string("ca"), data.string("notes")])
             .contains { $0.localizedCaseInsensitiveContains(query) }
     }
 }
@@ -340,7 +340,8 @@ private struct InventoryRow: View {
                         .frame(width: 32, height: 32).background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
                     VStack(alignment: .leading, spacing: 4) {
                         Text(cert.name).font(.headline).truncationMode(.middle)
-                        Text(cert.inventoryLabel).foregroundStyle(.secondary).font(.subheadline)
+                        Text(cert.tags.isEmpty ? cert.inventoryLabel : cert.inventoryLabel + " · " + cert.tags.joined(separator: ", "))
+                            .foregroundStyle(.secondary).font(.subheadline)
                     }.lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 Text(cert.status).font(.system(size: 12, weight: .semibold)).foregroundStyle(statusInk)

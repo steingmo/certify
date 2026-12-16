@@ -51,8 +51,7 @@ async function enroll(auto, input) {
   const names = existing?.names || [...new Set(String(input.domains || '').toLowerCase().split(/[\s,]+/).filter(Boolean))];
   const { host,ca,template } = existing || input;
   if (!names.length || names.some(n=> !/^(\*\.)?([a-z0-9-]+\.)+[a-z0-9-]+$/.test(n))) throw new Error('Enter DNS names separated by commas.');
-  if (!/^[a-z0-9.-]+(:\d+)?$/i.test(host) || !/^[\w .()-]{1,128}$/.test(ca) || !/^[\w.-]{1,128}$/.test(template))
-    throw new Error('Enter the WinRM host, CA common name and template short name.');
+  validTarget({host,ca,template});
   const id = existing?.id || crypto.randomUUID();
   const folder = path.join(auto.DATA_DIR,'adcs',id);
   const keyPath = path.join(folder,'pending.key');
@@ -74,18 +73,12 @@ async function enroll(auto, input) {
     key = pair[0];
     csr = pair[1].toString().replace(/-----[^-]+-----|\s/g,'');
   }
-  const data = {ca,template,csr,requestId:existing?.requestId};
-  const response = await winrm.runPowerShell(host,{user:input.user,password:input.password},requestScript,
-    Buffer.from(JSON.stringify(data)).toString('base64'));
-  const result = JSON.parse(response.stdout.trim());
-  if (![3,5].includes(result.status) || !Number.isSafeInteger(result.requestId) || result.requestId<=0)
-    throw new Error('AD CS did not issue this request. Check template permissions and CA disposition.');
-  if (existing && result.requestId!==existing.requestId) throw new Error('The CA returned a different request. Check the CA and request ID.');
+  const result = await submit(host,{user:input.user,password:input.password},{ca,template,csr,requestId:existing?.requestId});
   const detail = ca+' · '+template+' · #'+result.requestId;
   if (!existing) {
     fs.mkdirSync(folder,{mode:0o700,recursive:true});
     atomic(keyPath,key);
-    state.write('enrollment.json',[...pending(),{id,host,ca,template,names,requestId:result.requestId}]);
+    state.write('enrollment.json',[...pending(),{id,host,ca,template,names,requestId:result.requestId,autoRenew:input.autoRenew===true}]);
   }
   if (result.status===5) {
     state.audit('Pending AD CS approval',names[0],null,detail);
@@ -93,9 +86,92 @@ async function enroll(auto, input) {
   }
   const full = chain(result,names,key);
   auto.writeCertFiles(folder,names,key,full);
-  const cert = auto.addCertificate({folder,domains:names,env:'imported',ca:'adcs',autoRenew:false});
+  const renewing = input.autoRenew === true || (existing?.autoRenew === true && input.autoRenew !== false);
+  const cert = auto.addCertificate({folder,domains:names,env:'imported',ca:'adcs',autoRenew:false,adcs:{host,ca,template}});
   forget();
+  if (renewing) configure(auto,cert,{host,ca,template,user:input.user,password:input.password,autoRenew:true});
   auto.record(cert.id,'Issued by Microsoft AD CS',null,{},detail);
-  return { message:'Added '+names[0]+' to Certificates. Review destinations before deployment.' };
+  return { message:'Added '+names[0]+' to Certificates.'+(renewing?' Automatic renewal is on.':'')+' Review destinations before deployment.' };
 }
-module.exports={pending,enroll,chain};
+
+/** Submits a new CSR, or retrieves a pending request, through certreq's COM API on the CA host. */
+async function submit(host, login, {ca,template,csr,requestId}) {
+  const response = await winrm.runPowerShell(host,login,requestScript,
+    Buffer.from(JSON.stringify({ca,template,csr,requestId})).toString('base64'));
+  const result = JSON.parse(response.stdout.trim());
+  if (![3,5].includes(result.status) || !Number.isSafeInteger(result.requestId) || result.requestId<=0)
+    throw new Error('AD CS did not issue this request. Check template permissions and CA disposition.');
+  if (requestId && result.requestId!==requestId) throw new Error('The CA returned a different request. Check the CA and request ID.');
+  return result;
+}
+
+const loginAccount = id => 'adcs-' + id;
+function validTarget({host,ca,template}) {
+  if (!/^[a-z0-9.-]+(:\d+)?$/i.test(host||'') || !/^[\w .()-]{1,128}$/.test(ca||'') || !/^[\w.-]{1,128}$/.test(template||''))
+    throw new Error('Enter the WinRM host, CA common name and template short name.');
+}
+
+/**
+ * Saves or turns off automatic renewal for an AD CS certificate. The Windows
+ * login goes to the Keychain / DPAPI store, never certificates.json.
+ */
+function configure(auto, cert, input) {
+  if (cert.ca !== 'adcs' || cert.revoked) throw new Error('Automatic AD CS renewal applies to certificates issued by AD CS.');
+  if (input.autoRenew === false) {
+    auto.keychainDelete(loginAccount(cert.id));
+    auto.record(cert.id,'Turned off AD CS renewal',null,{autoRenew:false,adcsPending:null,renewRetry:null});
+    auto.syncScheduler();
+    return;
+  }
+  const target = {host:String(input.host||'').trim(),ca:String(input.ca||'').trim(),template:String(input.template||'').trim()};
+  validTarget(target);
+  const stored = auto.keychainGet(loginAccount(cert.id));
+  const changedHost = cert.adcs?.host && cert.adcs.host !== target.host;
+  if (input.user && input.password) auto.keychainSet(loginAccount(cert.id),{user:input.user,password:input.password});
+  else if (!stored || changedHost) throw new Error('Enter the Windows account and password for automatic renewal.');
+  auto.record(cert.id,'Saved AD CS renewal',null,{adcs:target,autoRenew:true},target.ca+' · '+target.template);
+  auto.syncScheduler();
+}
+
+/**
+ * Renews an AD CS certificate with a new key. A request that needs manager
+ * approval stays pending; later runs retrieve it with the same local key.
+ */
+async function renew(auto, cert, log = () => {}) {
+  const target = cert.adcs;
+  if (!target) throw new Error('Save the CA host, CA name and template for this certificate first.');
+  validTarget(target);
+  const login = auto.keychainGet(loginAccount(cert.id));
+  if (!login?.user || !login?.password) throw new Error('The Windows login for AD CS renewal is missing. Save it again under Automation.');
+  const folder = path.join(auto.DATA_DIR,'adcs','renew-'+cert.id);
+  const keyPath = path.join(folder,'pending.key');
+  const waiting = cert.adcsPending?.requestId && fs.existsSync(keyPath);
+  let key, csr;
+  if (waiting) {
+    key = fs.readFileSync(keyPath);
+    log('Checking AD CS request #'+cert.adcsPending.requestId+'…');
+  } else {
+    const acme = require('acme-client');
+    const pair = await acme.crypto.createCsr({commonName:cert.domains[0],altNames:cert.domains},await acme.crypto.createPrivateRsaKey(2048));
+    key = pair[0];
+    csr = pair[1].toString().replace(/-----[^-]+-----|\s/g,'');
+    log('Submitting a renewal request to '+target.ca+'…');
+  }
+  const result = await submit(target.host,login,{...target,csr,requestId:waiting?cert.adcsPending.requestId:undefined});
+  const detail = target.ca+' · '+target.template+' · #'+result.requestId;
+  if (result.status===5) {
+    if (!waiting) {
+      fs.mkdirSync(folder,{mode:0o700,recursive:true});
+      atomic(keyPath,key);
+      auto.updateCertificate(cert.id,{adcsPending:{requestId:result.requestId,at:new Date().toISOString()}});
+    }
+    return { pending:true, detail, message:'Renewal awaits CA approval (request #'+result.requestId+'). Certify checks again daily.' };
+  }
+  const issued = auto.writeCertFiles(cert.folder,cert.domains,key,chain(result,cert.domains,key));
+  fs.rmSync(folder,{recursive:true,force:true});
+  auto.updateCertificate(cert.id,{adcsPending:null});
+  log('Issued by AD CS — valid until '+new Date(issued.notAfter).toDateString()+'.');
+  return issued;
+}
+
+module.exports={pending,enroll,chain,configure,renew,submit};

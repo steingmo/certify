@@ -24,6 +24,12 @@ const pem = fs.readFileSync(file, 'utf8');
 const cert = { domains, folder: root, env: 'production' };
 const dir = auto.directory(cert);
 after(() => fs.rmSync(root, { recursive: true, force: true }));
+// Keep the suite offline: renewal-window lookups must be mocked per test.
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, ...rest) => {
+  if (/letsencrypt\.org|zerossl\.com/.test(String(url))) throw new Error('Unexpected CA request in tests: ' + url);
+  return realFetch(url, ...rest);
+};
 
 test('staging and production use separate paths and reject malformed domains', () => {
   const input = { domains: domains.join('\n'), saveFolder: root, email: 'admin@example.org' };
@@ -971,4 +977,261 @@ test('Docker rolls back both PEM files on restart failure, Traefik protects unre
     const keyPath=yaml.match(/keyFile: "([^"]+)"/)[1];
     assert.equal(fs.readFileSync(keyPath,'utf8').trim(),key.toString().trim());
   } finally {fs.rmSync(folder,{recursive:true,force:true});}
+});
+
+/* ------------------------------------------------------------ 4.3 */
+
+const renewal = require('./renewal');
+const caDirectory = { newOrder: 'https://ca.test/new-order', renewalInfo: 'https://ca.test/renewal-info',
+  meta: { profiles: { classic: 'https://ca.test/classic', shortlived: 'https://ca.test/short', 'bad name': 'x' } } };
+function mockCa(t, windowFor, retryAfter = '21600') {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    url = String(url);
+    requests.push(url);
+    if (/directory$/.test(url)) return new Response(JSON.stringify(caDirectory));
+    if (url.startsWith(caDirectory.renewalInfo + '/')) return new Response(JSON.stringify(windowFor(url)), { headers: { 'retry-after': retryAfter } });
+    throw new Error('unexpected ' + url);
+  });
+  return requests;
+}
+
+test('ARI certificate identifier uses the issuer key ID and the DER serial, including a leading zero', () => {
+  const ca = path.join(root, 'ari-ca'), leafBase = path.join(root, 'ari-leaf'), ext = path.join(root, 'ari.ext');
+  fs.writeFileSync(ext, '[ca]\nbasicConstraints=critical,CA:true\nsubjectKeyIdentifier=hash\n[leaf]\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\nsubjectAltName=DNS:ari.example.org\n');
+  const ssl = args => execFileSync('/usr/bin/openssl', args, { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+  const caConfig = path.join(root, 'ari-ca.cnf');
+  fs.writeFileSync(caConfig, '[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\nbasicConstraints=critical,CA:true\nsubjectKeyIdentifier=hash\n');
+  ssl(['req', '-newkey', 'rsa:2048', '-nodes', '-x509', '-config', caConfig, '-subj', '/CN=ARI CA', '-days', '30', '-keyout', ca + '.key', '-out', ca + '.pem']);
+  ssl(['req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=ari.example.org', '-keyout', leafBase + '.key', '-out', leafBase + '.csr']);
+  ssl(['x509', '-req', '-in', leafBase + '.csr', '-CA', ca + '.pem', '-CAkey', ca + '.key', '-set_serial', '0x8F0102', '-days', '30', '-extfile', ext, '-extensions', 'leaf', '-out', leafBase + '.pem']);
+  const text = ssl(['x509', '-in', leafBase + '.pem', '-noout', '-text']);
+  const keyId = text.match(/Authority Key Identifier:\s*(?:keyid:)?([0-9A-F:]+)/i)[1].replace(/:/g, '');
+  const expected = Buffer.from(keyId, 'hex').toString('base64url') + '.' + Buffer.from('008f0102', 'hex').toString('base64url');
+  assert.equal(renewal.certIdentifier(fs.readFileSync(leafBase + '.pem')), expected);
+  assert.throws(() => renewal.certIdentifier(pem), /authority key identifier/);
+});
+
+test('ARI window drives renewal timing, keeps its random moment and flags an earlier window', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  state.write('certificates.json', []);
+  auto.writeCertFiles(root, domains, key, pem);
+  const c = auto.addCertificate({ ...cert, providerId: 'p', autoRenew: true, ca: 'letsencrypt' });
+  const info = auto.certificateInfo(c);
+  const day = 86400000;
+  let start = Date.now() + 20 * day;
+  let offline = false;
+  const requests = mockCa(t, () => { if (offline) throw new Error('offline'); return { suggestedWindow: { start: new Date(start).toISOString(), end: new Date(start + day).toISOString() }, explanationURL: 'https://ca.test/why' }; });
+  t.mock.method(renewal, 'certIdentifier', () => 'kid.serial');
+  let { ari, early } = await renewal.refresh(auto, c, 'pem', info.fingerprint);
+  assert(requests.includes('https://ca.test/renewal-info/kid.serial'));
+  assert(Date.parse(ari.at) >= start && Date.parse(ari.at) <= start + day);
+  assert.equal(early, false);
+  assert(Date.parse(ari.nextCheck) - Date.now() > 5 * 3600000);
+  let stored = auto.listCertificates()[0];
+  assert.equal(auto.renewal.renewAt(stored, info).source, 'ari');
+  assert.equal(auto.isDue(info, stored), false);
+  // Not stale yet: no new request.
+  const count = requests.length;
+  await renewal.refresh(auto, stored, 'pem', info.fingerprint);
+  assert.equal(requests.length, count);
+  // Same window on recheck keeps the chosen moment; an earlier window is reported.
+  auto.updateCertificate(c.id, { ari: { ...stored.ari, nextCheck: new Date(0).toISOString() } });
+  ({ ari } = await renewal.refresh(auto, auto.listCertificates()[0], 'pem', info.fingerprint));
+  assert.equal(ari.at, stored.ari.at);
+  start = Date.now() - day;
+  auto.updateCertificate(c.id, { ari: { ...ari, nextCheck: new Date(0).toISOString() } });
+  ({ ari, early } = await renewal.refresh(auto, auto.listCertificates()[0], 'pem', info.fingerprint));
+  assert.equal(early, true);
+  stored = auto.listCertificates()[0];
+  assert.equal(auto.isDue(info, stored), true);
+  assert.equal(auto.renewalWanted(stored, info, false), true, 'a reached ARI moment renews on any 15-minute run');
+  // Without ARI the 90-day lifetime rule still applies, and only on the daily run.
+  assert.equal(auto.isDue(info, { }), false);
+  assert.equal(auto.renewal.renewAt({}, info).source, 'lifetime');
+  // A failed lookup keeps the previous window and retries within the hour.
+  offline = true;
+  auto.updateCertificate(c.id, { ari: { ...stored.ari, nextCheck: new Date(0).toISOString() } });
+  ({ ari } = await renewal.refresh(auto, auto.listCertificates()[0], 'pem', info.fingerprint));
+  assert.equal(ari.at, stored.ari.at);
+  assert.match(ari.error, /offline/);
+  assert(Date.parse(ari.nextCheck) - Date.now() <= 3600000 + 1000);
+});
+
+test('orders carry the chosen profile and the replaced certificate, and fall back when replaces is refused', async t => {
+  mockCa(t, () => ({}));
+  await assert.rejects(renewal.checkProfile('staging', 'letsencrypt', 'tlsserver'), /does not offer/);
+  assert.equal(await renewal.checkProfile('staging', 'letsencrypt', 'shortlived'), 'shortlived');
+  assert.throws(() => renewal.profileName('bad name'), /valid certificate profile/);
+  assert.deepEqual((await renewal.profiles('staging', 'letsencrypt')).map(p => p.name), ['classic', 'shortlived']);
+  const sent = [];
+  const client = { createOrder: async body => { sent.push({ ...body }); if (body.replaces) throw new Error('urn:ietf:params:acme:error:alreadyReplaced: already replaced'); return { url: 'o' }; } };
+  const notes = [];
+  renewal.orderOptions(client, { profile: 'shortlived', replaces: 'kid.serial' }, m => notes.push(m));
+  await client.createOrder({ identifiers: [{ type: 'dns', value: 'example.org' }] });
+  assert.deepEqual(sent.map(b => [b.profile, b.replaces]), [['shortlived', 'kid.serial'], ['shortlived', undefined]]);
+  assert.match(notes[0], /regular order/);
+  const plain = { createOrder: async b => b };
+  assert.equal(renewal.orderOptions(plain, {}), plain);
+  // Renewal passes `replaces` only when ARI is known to be supported.
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  state.write('certificates.json', []);
+  auto.writeCertFiles(root, domains, key, pem);
+  const c = auto.addCertificate({ ...cert, providerId: 'p', profile: 'shortlived', ari: { fingerprint: 'x', start: 'y' } });
+  const issued = t.mock.method(auto, 'issueWithProvider', async () => ({ notAfter: new Date() }));
+  t.mock.method(renewal, 'certIdentifier', () => 'kid.serial');
+  await auto.renewCertificate(c);
+  assert.equal(issued.mock.calls[0].arguments[0].replaces, 'kid.serial');
+  assert.equal(issued.mock.calls[0].arguments[0].profile, 'shortlived');
+  assert.equal(auto.listCertificates()[0].ari, null);
+  auto.updateCertificate(c.id, { ari: { unsupported: true } });
+  await auto.renewCertificate(auto.listCertificates()[0]);
+  assert.equal(issued.mock.calls[1].arguments[0].replaces, '');
+});
+
+test('failed automatic renewals back off 1-16 hours, then wait for the daily check', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  state.write('certificates.json', []);
+  auto.writeCertFiles(root, domains, key, pem);
+  const c = auto.addCertificate({ ...cert, providerId: 'p', autoRenew: true });
+  const info = auto.certificateInfo(c);
+  t.mock.method(auto, 'issueWithProvider', async () => { throw new Error('DNS provider unavailable'); });
+  const failed = await auto.renewCertificate(c);
+  assert.equal(failed.ok, false);
+  assert(!auto.listCertificates()[0].renewRetry, 'a manual renewal does not start the backoff');
+  const hours = [];
+  let current = auto.listCertificates()[0];
+  for (let i = 0; i < 6; i++) {
+    const next = renewal.failedRetry(current.renewRetry, info.fingerprint);
+    hours.push(next.at ? Math.round((Date.parse(next.at) - Date.now()) / 3600000) : null);
+    current = { ...current, renewRetry: next };
+  }
+  assert.deepEqual(hours, [1, 2, 4, 8, 16, null]);
+  const waiting = { ...current, renewRetry: { count: 1, fingerprint: info.fingerprint, at: new Date(Date.now() + 3600000).toISOString() } };
+  assert.equal(auto.renewalWanted(waiting, info, true), false, 'backing off even on the daily run');
+  assert.equal(auto.renewalWanted({ ...waiting, renewRetry: { ...waiting.renewRetry, at: new Date(0).toISOString() } }, info, false), true);
+  const past = new Date(Date.now() - 1000).toISOString();
+  const exhausted = { ...current, ari: { fingerprint: info.fingerprint, at: past }, renewRetry: { count: 6, fingerprint: info.fingerprint, at: null } };
+  assert.equal(auto.renewalWanted(exhausted, info, false), false);
+  assert.equal(auto.renewalWanted(exhausted, info, true), true);
+  // The scheduler records the first retry and reports when it will happen.
+  t.mock.method(delivery, 'alert', async () => {});
+  auto.updateCertificate(c.id, { ari: { fingerprint: info.fingerprint, at: past, nextCheck: new Date(Date.now() + 3600000).toISOString() } });
+  const [result] = await auto.renewDue();
+  assert.equal(result.ok, false);
+  const stored = auto.listCertificates()[0];
+  assert.equal(stored.renewRetry.count, 1);
+  assert.match(stored.history[0].detail, /^Retry /);
+});
+
+test('tags and notes are validated, and the deployment preview reports changes without contacting servers', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  state.write('certificates.json', []);
+  auto.writeCertFiles(root, domains, key, pem);
+  const fingerprint = auto.certificateInfo(cert).fingerprint;
+  const c = auto.addCertificate({ ...cert, destinations: [
+    { id: 'a', kind: 'sftp', host: 'web1.example.org', target: '/srv/tls' },
+    { id: 'b', kind: 'nginx', host: 'web2.example.org', target: '/etc/tls', fingerprint, endpoint: 'other.example.net:443' },
+    { id: 'c', kind: 'synology', host: 'nas.example.org', target: 'Default', fingerprint: 'old' },
+  ] });
+  const session = process.env.CERTIFY_SESSION;
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(r => server.once('listening', r));
+  const call = (action, body) => fetch(`http://127.0.0.1:${server.address().port}/api/manage/${c.id}/${action}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-certify-session': session, authorization: 'Bearer ' + session }, body: JSON.stringify(body) }).then(r => r.json());
+  assert.match((await call('annotate', { tags: 'x'.repeat(40) })).error, /up to 12 tags/);
+  assert.deepEqual(await call('annotate', { tags: 'Customer A, prod, prod', notes: 'Owner: web team' }), { ok: true });
+  const stored = auto.listCertificates()[0];
+  assert.deepEqual(stored.tags, ['Customer A', 'prod']);
+  assert.equal(stored.notes, 'Owner: web team');
+  const deploy = t.mock.method(delivery, 'deploy', async () => {});
+  t.mock.method(auto, 'keychainGet', () => null);
+  const plan = await call('preview', {});
+  assert.equal(deploy.mock.callCount(), 0);
+  assert.deepEqual(plan.blockers, []);
+  assert.equal(plan.ready, false);
+  const [a, b, d] = plan.items;
+  assert.equal(a.change, 'First deployment');
+  assert.match(a.effect, /SFTP/);
+  assert.match(b.change, /Already has this certificate/);
+  assert.match(b.warnings.join(), /does not cover other\.example\.net/);
+  assert.equal(d.change, 'Replaces an older certificate');
+  assert.match(d.warnings.join(), /saved login/);
+  assert.deepEqual((await call('preview', { ids: ['a'] })).items.map(i => i.id), ['a']);
+  assert.match((await call('preview', { ids: ['missing'] })).error, /saved destination/);
+});
+
+test('AD CS certificates renew automatically with a stored login, including manager approval', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  state.write('certificates.json', []);
+  const enrollment = require('./enrollment'), winrm = require('./winrm'), forge = require('node-forge');
+  const secrets = new Map();
+  t.mock.method(auto, 'keychainGet', name => secrets.get(name) ?? null);
+  t.mock.method(auto, 'keychainSet', (name, value) => secrets.set(name, value));
+  t.mock.method(auto, 'keychainDelete', name => secrets.delete(name));
+  t.mock.method(delivery, 'alert', async () => {});
+  const names = ['intranet.example.org'];
+  const folder = path.join(root, 'adcs-renew');
+  const first = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  let csr, approve = false, submitted = 0;
+  const sign = (publicKey, days, since = Date.now() - 1000) => {
+    const leaf = forge.pki.createCertificate();
+    leaf.publicKey = publicKey;
+    leaf.serialNumber = '0' + (++submitted);
+    leaf.validity.notBefore = new Date(since);
+    leaf.validity.notAfter = new Date(Date.now() + days * 86400000);
+    leaf.setSubject([{ name: 'commonName', value: names[0] }]);
+    leaf.setIssuer([{ name: 'commonName', value: 'Example CA' }]);
+    leaf.setExtensions([{ name: 'subjectAltName', altNames: [{ type: 2, value: names[0] }] }]);
+    leaf.sign(forge.pki.privateKeyFromPem(key.toString()), forge.md.sha256.create());
+    return leaf;
+  };
+  const encode = asn => forge.util.encode64(forge.asn1.toDer(asn).getBytes());
+  const issue = leaf => { const b = forge.pkcs7.createSignedData(); b.addCertificate(leaf);
+    return { leaf: encode(forge.pki.certificateToAsn1(leaf)), chain: encode(b.toAsn1()) }; };
+  // An existing AD CS certificate that is two-thirds through its lifetime.
+  const old = sign(forge.pki.publicKeyFromPem(crypto.createPublicKey(first).export({ type: 'spki', format: 'pem' })), 1, Date.now() - 20 * 86400000);
+  auto.writeCertFiles(folder, names, first, forge.pki.certificateToPem(old));
+  const c = auto.addCertificate({ folder, domains: names, env: 'imported', ca: 'adcs' });
+  assert.throws(() => enrollment.configure(auto, c, { host: 'ca.example.org', ca: 'Example CA', template: 'WebServer' }), /Windows account/);
+  assert.throws(() => enrollment.configure(auto, c, { host: 'bad host', ca: 'Example CA', template: 'WebServer', user: 'u', password: 'p' }), /WinRM host/);
+  enrollment.configure(auto, c, { host: 'ca.example.org', ca: 'Example CA', template: 'WebServer', user: 'svc', password: 'renew-secret' });
+  let stored = auto.listCertificates()[0];
+  assert(stored.autoRenew && stored.adcs.template === 'WebServer');
+  assert(!fs.readFileSync(path.join(root, 'certificates.json'), 'utf8').includes('renew-secret'));
+  t.mock.method(winrm, 'runPowerShell', async (host, login, script, stdin) => {
+    assert.deepEqual(login, { user: 'svc', password: 'renew-secret' });
+    const data = JSON.parse(Buffer.from(stdin, 'base64').toString());
+    if (!data.requestId) {
+      csr = forge.pki.certificationRequestFromAsn1(forge.asn1.fromDer(Buffer.from(data.csr, 'base64').toString('binary')));
+      return { stdout: JSON.stringify({ requestId: 77, status: 5 }) };
+    }
+    if (!approve) return { stdout: JSON.stringify({ requestId: 77, status: 5 }) };
+    return { stdout: JSON.stringify({ requestId: 77, status: 3, ...issue(sign(csr.publicKey, 365)) }) };
+  });
+  const before = auto.certificateInfo(stored).fingerprint;
+  assert.equal(auto.renewalWanted(stored, auto.certificateInfo(stored), true), true);
+  let [result] = await auto.renewDue();
+  assert.equal(result.pending, true);
+  stored = auto.listCertificates()[0];
+  assert.equal(stored.adcsPending.requestId, 77);
+  assert.equal(auto.certificateInfo(stored).fingerprint, before);
+  [result] = await auto.renewDue(() => {}, false);
+  assert.equal(auto.listCertificates()[0].adcsPending.requestId, 77, 'still waiting for approval');
+  approve = true;
+  [result] = await auto.renewDue();
+  assert.equal(result.ok, true);
+  stored = auto.listCertificates()[0];
+  assert.equal(stored.adcsPending, null);
+  assert.notEqual(auto.certificateInfo(stored).fingerprint, before);
+  assert(!fs.existsSync(path.join(auto.DATA_DIR, 'adcs', 'renew-' + c.id)));
+  enrollment.configure(auto, stored, { autoRenew: false });
+  assert.equal(auto.listCertificates()[0].autoRenew, false);
+  assert.equal(secrets.has('adcs-' + c.id), false);
 });

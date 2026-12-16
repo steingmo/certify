@@ -11,6 +11,7 @@ struct CertificateView: View {
     @State private var renew = false
     @State private var monitor = ""
     @State private var reminders = ""
+    @State private var profile = ""
     @State private var tab = 0
     @State private var password = ""
     @State private var remember = false
@@ -26,12 +27,13 @@ struct CertificateView: View {
         reminders = (data["reminders"] as? [Int] ?? (previous > 0 ? [previous] : [])).map(String.init).joined(separator: ", ")
         monitor = data.string("monitor")
         remember = data.flag("pfx")
+        profile = data.string("profile")
     }
 
     func save() {
         library.perform("Saving…") {
             try await library.api(route + "save", ["providerId": provider, "autoRenew": renew, "email": email,
-                "monitor": monitor, "warnDays": 0, "reminders": reminders])
+                "monitor": monitor, "warnDays": 0, "reminders": reminders, "profile": profile])
             library.notice = "Settings saved."
         }
     }
@@ -75,6 +77,7 @@ struct CertificateView: View {
                 Button("Show files in Finder") { showFile(cert.directory) }
             }
             if !cert.data.flag("revoked") { VersionHistory(cert: cert) }
+            NotesSection(cert: cert)
             Section("Windows PFX") {
                 FormInput("Password", text: $password, hint: "Enter password", secure: true)
                 if managed { Toggle("Remember in Keychain for renewals", isOn: $remember) }
@@ -95,13 +98,17 @@ struct CertificateView: View {
 
     var automation: some View {
         Form {
+            if data.string("ca") == "adcs" && !data.flag("revoked") { AdcsRenewalSection(cert: cert) }
             if managed {
                 Section("Renewal") {
                     ProviderPicker(provider: $provider)
                     FormInput("Contact email", text: $email, hint: "admin@example.com")
                     Toggle("Renew automatically", isOn: $renew).disabled(provider.isEmpty)
                         .onChange(of: provider) { if $0.isEmpty { renew = false } }
-                    Text("Certify checks daily at \(library.schedule.string("time")). A staging test creates real DNS records and discards the test certificate.").foregroundStyle(.secondary)
+                    ProfilePicker(profile: $profile, ca: data.string("ca").isEmpty ? "letsencrypt" : data.string("ca"), environment: data.string("env"))
+                    Text("Certify checks every 15 minutes for the certificate authority’s renewal window, and daily at \(library.schedule.string("time")). Failed renewals retry after 1, 2, 4, 8 and 16 hours. A staging test creates real DNS records and discards the test certificate.").foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    RenewalSchedule(data: data)
                     HStack {
                         Button("Test saved settings") { perform("Dry") }
                         Button("Renew now") { action = "Renew" }

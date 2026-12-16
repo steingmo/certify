@@ -74,7 +74,7 @@ function validateDomain(d) {
 /* ------------------------------------------------------ 1. create order */
 
 /** Validates the Step 1 form; returns { list, email, env, folder } or throws a user-facing Error. */
-function parseRequest({ domains, email, environment, saveFolder, ca } = {}) {
+function parseRequest({ domains, email, environment, saveFolder, ca, profile } = {}) {
   const list = String(domains || '')
     .split(/\r?\n/)
     .map((d) => d.trim().toLowerCase())
@@ -89,7 +89,7 @@ function parseRequest({ domains, email, environment, saveFolder, ca } = {}) {
   const dest = env === 'staging' ? path.join(folder, '.staging') : folder;
   const existing = auto.listCertificates().find(c => auto.directory(c) === path.join(dest, sanitizeFolderName(list[0])));
   if (existing && (existing.env !== env || existing.domains[0] !== list[0])) throw new Error('Another certificate uses this folder. Choose a separate folder.');
-  return { list, email, env, folder: dest, ca: authority };
+  return { list, email, env, folder: dest, ca: authority, profile: auto.renewal.profileName(profile) };
 }
 
 app.post('/api/order', async (req, res) => {
@@ -97,9 +97,11 @@ app.post('/api/order', async (req, res) => {
   try { parsed = parseRequest(req.body); } catch (err) { return res.status(400).json({ error: err.message }); }
   try {
     const { list, email, env, folder, ca } = parsed;
+    const profile = await auto.renewal.checkProfile(env, ca, parsed.profile);
 
     const acme = getAcme();
     const client = new acme.Client(await auto.acmeClientOptions(env, ca));
+    auto.renewal.orderOptions(client, { profile });
 
     await client.createAccount({
       termsOfServiceAgreed: true,
@@ -133,7 +135,7 @@ app.post('/api/order', async (req, res) => {
     }
 
     const id = String(orderSeq++);
-    orders.set(id, { client, order, pending, records, list, env, folder, email, ca });
+    orders.set(id, { client, order, pending, records, list, env, folder, email, ca, profile });
 
     res.json({ id, environment: env, ca, saveFolder: folder, records });
   } catch (err) {
@@ -191,7 +193,7 @@ app.post('/api/issue', async (req, res) => {
       const finalized = await client.finalizeOrder(order, csr);
       const issued = auto.writeCertFiles(folder, list, certKey, await client.getCertificate(finalized));
       entry.issued = issued;
-      const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, ca: entry.ca || 'letsencrypt', folder, isolated: true });
+      const cert = auto.addCertificate({ domains: list, email: entry.email, env: entry.env, ca: entry.ca || 'letsencrypt', profile: entry.profile || '', folder, isolated: true });
       entry.certificateId = cert.id;
       if (token) orders.delete(String(req.body.id));
       auto.record(cert.id, 'Issued manually');
@@ -307,13 +309,13 @@ app.delete('/api/providers/:id', (req, res) => {
 app.post('/api/auto-issue', (req, res) => {
   let parsed;
   try { parsed = parseRequest(req.body); } catch (err) { return res.status(400).json({ error: err.message }); }
-  const { list, email, env, folder, ca } = parsed;
+  const { list, email, env, folder, ca, profile } = parsed;
   const providerId = String(req.body.providerId || '');
   if (!auto.listProviders().some((p) => p.id === providerId)) return res.status(400).json({ error: 'Choose a DNS provider.' });
 
   const jobId = startJob(log => state.exclusive('certificate:' + auto.directory({ folder, domains: list }), async () => {
-    const issued = await auto.issueWithProvider({ domains: list, email, env, folder, providerId, ca }, log);
-    const cert = auto.addCertificate({ domains: list, email, env, ca, folder, isolated: true, providerId, autoRenew: !!req.body.autoRenew, lastRun: new Date().toISOString(), lastError: null });
+    const issued = await auto.issueWithProvider({ domains: list, email, env, folder, providerId, ca, profile }, log);
+    const cert = auto.addCertificate({ domains: list, email, env, ca, profile, folder, isolated: true, providerId, autoRenew: !!req.body.autoRenew, lastRun: new Date().toISOString(), lastError: null });
     auto.record(cert.id, 'Issued');
     if (cert.autoRenew) log('Automatic renewal is on.');
     // Register like a manual order so Step 3 downloads / PFX export work unchanged.
@@ -334,7 +336,9 @@ function serializeCertificates(providers = auto.listProviders()) {
       ...c,
       destinations: auto.destinations(c),
       outDir: auto.directory(c),
-      renewAt: info && new Date(+info.notBefore + (+info.notAfter - +info.notBefore) * 2 / 3),
+      ...(() => { const plan = auto.renewal.renewAt(c, info); return { renewAt: plan?.at || null, renewSource: plan?.source || null }; })(),
+      renewalWindow: c.ari?.start && info && c.ari.fingerprint === info.fingerprint ? { start: c.ari.start, end: c.ari.end, explanationURL: c.ari.explanationURL || '' } : null,
+      adcsLogin: c.ca === 'adcs' ? !!(c.adcs && c.autoRenew) : undefined,
       guidance: c.revoked ? 'Remove the revoked entry after replacing it.' :
         !info ? 'Check the certificate folder or restore a backup.' :
         c.exportError ? 'Export the PFX again with a new password.' :
@@ -342,9 +346,11 @@ function serializeCertificates(providers = auto.listProviders()) {
         c.monitorError ? 'Check the TLS address and the certificate served there.' :
         c.lastError ? 'Check the DNS provider and try a staging test.' :
         auto.destinations(c).some(d => d.lastRun && d.fingerprint !== info.fingerprint) ? 'Review servers still using an older certificate.' :
+        c.ca === 'adcs' && c.adcsPending ? 'Approve the pending renewal request on the CA.' :
+        c.ca === 'adcs' && c.autoRenew ? 'Check the automatic renewal date below.' :
         c.env === 'imported' ? 'Use Replace to import a renewed certificate.' :
         c.autoRenew ? 'Check the automatic renewal date below.' : 'Renew or request a new certificate before expiry.',
-      due: auto.isDue(info),
+      due: auto.isDue(info, c),
       provider: byId.get(c.providerId) || (c.providerId ? 'Missing provider' : 'Manual'),
       ...info,
     };
@@ -356,6 +362,13 @@ app.get('/api/certificates', (req, res) => {
     scheduler: auto.getSchedulerStatus(),
     certificates: serializeCertificates(),
   });
+});
+
+app.get('/api/acme-profiles', async (req, res) => {
+  const ca = auto.normalizeCa(req.query.ca);
+  const env = ca === 'zerossl' || req.query.env === 'production' ? 'production' : 'staging';
+  try { res.json({ profiles: await auto.renewal.profiles(env, ca) }); }
+  catch (err) { res.json({ profiles: [], error: friendlyError(err) }); }
 });
 
 app.post('/api/certificates/:id/renew', (req, res) => {

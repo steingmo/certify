@@ -45,6 +45,8 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
 - Runs standalone without the app: `cd server && npm install && npm
   start` → http://127.0.0.1:8443 (data dir defaults to `server/data/`).
   Use `CERTIFY_NO_SCHEDULER=1` to avoid changing the desktop LaunchAgent.
+- Both Mac build scripts copy an explicit list of server files — add new
+  server modules to `build.sh` and `release.sh`.
 - `native.js` registers desktop-only endpoints. `files.js` handles backups
   and conversions. `delivery.js` handles deployments, TLS checks and alerts.
 - `extra-dns.js` provides eight additional DNS adapters. Five call the Go
@@ -71,7 +73,24 @@ local caches) → `POST /api/issue` (complete challenges, finalize, write
   `/api/jobs/:id`) — it takes minutes, longer than a web-view request.
 - Renewal: `node server.js --renew` renews auto-renew certificates with
   under a third of their lifetime left (read from `cert.pem` on disk),
-  posts a notification via `osascript`, exits. `syncScheduler()` (called on
+  or earlier when the CA's ARI window says so, posts a notification via
+  `osascript`, exits. The agent runs every 15 minutes; the lifetime check
+  runs once a day, a reached ARI moment or a due retry on any run.
+- `renewal.js` (4.3): ARI (RFC 9773) — `certIdentifier()` builds the
+  `<AKI keyid>.<serial>` ID, `refresh()` stores the window plus a random
+  moment inside it on the certificate (`ari`) and honours Retry-After;
+  renewals send `replaces`. ACME profiles come from the directory's
+  `meta.profiles`. `orderOptions()` wraps `client.createOrder` on one
+  client instance because acme-client 5.4 `auto()` builds the newOrder
+  payload itself and has no ARI/profile support — keep using its API
+  rather than hand-rolling requests. Failed automatic renewals back off
+  1, 2, 4, 8, 16 hours (`renewRetry`), then wait for the daily check.
+- AD CS certificates (`ca: 'adcs'`) can renew automatically
+  (`enrollment.renew`): the Windows login lives in the Keychain under
+  `adcs-<certId>`, a request awaiting approval is kept as `adcsPending`
+  with its key in `<data>/adcs/renew-<certId>/` and retrieved daily.
+- Deployment preview (`manage/:id/preview`) checks names, chain, key and
+  saved logins locally and never contacts a destination. `syncScheduler()` (called on
   server start and when certificates change) installs
   `~/Library/LaunchAgents/com.steingrimosa.certify.renew.plist` — daily
   03:17 + RunAtLoad, pointing at `process.execPath` and this `server.js` —

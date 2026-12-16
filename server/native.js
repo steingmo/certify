@@ -143,13 +143,23 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
         case 'inspect':
           return res.json(files.describe(new crypto.X509Certificate(read())));
         case 'save': {
-          const { providerId, email, monitor, warnDays, autoRenew } = input;
+          const adcs = cert.ca === 'adcs';
+          const { monitor, warnDays } = input;
+          // AD CS renewal has its own settings (adcs-renewal); keep its provider and switch untouched.
+          const providerId = adcs ? null : input.providerId;
+          const email = adcs ? cert.email : input.email;
+          const autoRenew = adcs ? !!cert.autoRenew : input.autoRenew;
           if (monitor) delivery.endpoint(monitor);
           if (!Number.isInteger(warnDays) || warnDays < 0 || warnDays > 365) throw new Error('Warning days must be between 0 and 365.');
           if (providerId && (!auto.listProviders().some(p => p.id === providerId) || !/^\S+@\S+\.\S+$/.test(email))) throw new Error('Choose a provider and valid email.');
-          if (autoRenew && (!providerId || cert.revoked || cert.env === 'imported')) throw new Error('Automatic renewal requires an active ACME certificate and DNS provider.');
+          if (!adcs && autoRenew && (!providerId || cert.revoked || cert.env === 'imported')) throw new Error('Automatic renewal requires an active ACME certificate and DNS provider.');
+          let profile = cert.profile || '';
+          if (input.profile !== undefined && !adcs && cert.env !== 'imported') {
+            profile = auto.renewal.profileName(input.profile);
+            if (profile !== (cert.profile || '')) await auto.renewal.checkProfile(cert.env, auto.normalizeCa(cert.ca), profile);
+          }
           const reminders = input.reminders === undefined ? (warnDays ? [warnDays] : []) : parseDays(input.reminders);
-          auto.record(id, 'Updated automation', null, { providerId, email, autoRenew, monitor, warnDays: reminders[0] || 0, reminders,
+          auto.record(id, 'Updated automation', null, { providerId, email, autoRenew, profile, monitor, warnDays: reminders[0] || 0, reminders,
             ...(JSON.stringify(reminders) !== JSON.stringify(cert.reminders) && { lastReminder: null }),
             ...(monitor !== cert.monitor && { monitorError: null, checkedAt: null }) });
           auto.syncScheduler();
@@ -165,6 +175,18 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
           auto.keychainDelete('pfx-' + id);
           break;
         case 'monitor': return res.json(await auto.checkRemote(cert));
+        case 'annotate': {
+          const tags = [...new Set((Array.isArray(input.tags) ? input.tags : String(input.tags || '').split(','))
+            .map(t => String(t).trim()).filter(Boolean))];
+          if (tags.length > 12 || tags.some(t => !/^[\p{L}\p{N}][\p{L}\p{N} ._&/-]{0,31}$/u.test(t))) throw new Error('Use up to 12 tags of 32 characters: letters, numbers, spaces and . _ - & /');
+          const notes = String(input.notes || '').replace(/\r\n/g, '\n');
+          if (notes.length > 4000) throw new Error('Notes can be up to 4,000 characters.');
+          auto.updateCertificate(id, { tags, notes });
+          require('./state').audit('Updated tags and notes', cert.domains[0], null, tags.join(', '));
+          break;
+        }
+        case 'preview': return res.json(auto.preview(cert, input.ids));
+        case 'adcs-renewal': require('./enrollment').configure(auto, cert, input); break;
         case 'destination': auto.configureDestination(cert, input); auto.syncScheduler(); break;
         case 'remove-destination': auto.configureDestination(cert, input, true); auto.syncScheduler(); break;
         case 'dry':

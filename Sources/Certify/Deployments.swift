@@ -107,6 +107,7 @@ struct DestinationSection: View {
     let cert: Certificate
     @State private var editing: String?
     @State private var confirmation: DestinationAction?
+    @State private var reviewing: DestinationAction?
     private var route: String { "manage/" + cert.id + "/" }
 
     private func confirm(_ action: DestinationAction) {
@@ -150,7 +151,7 @@ struct DestinationSection: View {
                 Button("Verify") { verify([item]) }
             }
             Button("Edit") { editing = id }
-            Button(error.isEmpty ? "Deploy now" : "Retry") { confirmation = DestinationAction(id: id, name: name, remove: false) }
+            Button(error.isEmpty ? "Deploy now" : "Retry") { reviewing = DestinationAction(id: id, name: name, remove: false) }
                 .buttonStyle(.borderedProminent)
             Button(role: .destructive) { confirmation = DestinationAction(id: id, name: name, remove: true) } label: {
                 Image(systemName: "trash")
@@ -167,7 +168,7 @@ struct DestinationSection: View {
 
     private func batch(_ rows: [JSON]) {
         let names = rows.map { [$0.string("host"), $0.string("target")].filter { !$0.isEmpty }.joined(separator: " · ") }
-        confirmation = DestinationAction(id: "batch", name: names.joined(separator: "\n"), remove: false, ids: rows.map { $0.string("id") })
+        reviewing = DestinationAction(id: "batch", name: names.joined(separator: "\n"), remove: false, ids: rows.map { $0.string("id") })
     }
 
     var body: some View {
@@ -199,6 +200,9 @@ struct DestinationSection: View {
                 ForEach(cert.destinations.indices, id: \.self) { index in row(cert.destinations[index]) }
                 if cert.destinations.isEmpty { Text("No destinations configured.").foregroundStyle(.secondary) }
             }
+        }
+        .sheet(item: $reviewing) { action in
+            DeploymentPreview(cert: cert, ids: action.ids.isEmpty ? [action.id] : action.ids).environmentObject(library)
         }
         .alert(item: $confirmation) { action in
             Alert(title: Text(action.remove ? "Remove destination?" : "Deploy \(cert.name)?"),

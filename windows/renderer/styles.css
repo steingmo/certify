@@ -297,3 +297,10 @@ dialog .flex-row { justify-content: flex-end; margin-top: 20px; }
 #team-content .flex-row {margin:12px 0}
 #team-content .card {overflow-wrap:anywhere}
 #question {max-height:85vh; overflow:auto; overflow-wrap:anywhere}
+
+/* 4.3 — renewal plan and deployment preview */
+.renewal-plan { display: grid; gap: 4px; padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--muted) 10%, transparent); }
+.renewal-plan .icon { vertical-align: -3px; }
+.preview-list { max-height: 46vh; overflow: auto; }
+.preview-list .row-item > div { display: grid; gap: 3px; }
+.preview-list .icon { vertical-align: -3px; }

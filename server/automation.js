@@ -19,6 +19,7 @@ let _forge;
 const getAcme = () => (_acme ||= require('acme-client'));
 const getForge = () => (_forge ||= require('node-forge'));
 const { providers: dnsProviders, findZone, publicResolver } = require('./dns-providers');
+const renewal = require('./renewal');
 
 const DATA_DIR = process.env.CERTIFY_DATA_DIR || path.join(__dirname, 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -212,6 +213,7 @@ function removeCertificate(id) {
     writeJson('certificates.json', listCertificates().filter((c) => c.id !== id));
 
     keychainDelete(`pfx-${id}`);
+    if (cert?.ca === 'adcs') keychainDelete('adcs-' + id);
     syncScheduler();
   });
 }
@@ -246,12 +248,12 @@ function certificateInfo(cert) {
   }
 }
 
-/** Renew once less than a third of the lifetime is left (30 days for 90-day certs). */
-function isDue(info) {
-  if (!info) return true;
-  const start = new Date(info.notBefore).getTime();
-  const end = new Date(info.notAfter).getTime();
-  return Date.now() > start + ((end - start) * 2) / 3;
+/**
+ * Renew once less than a third of the lifetime is left (30 days for 90-day
+ * certs), or earlier when the CA's ARI window says so (see renewal.js).
+ */
+function isDue(info, cert = {}) {
+  return renewal.due(cert, info);
 }
 
 /* ------------------------------------------------ provider issuance */
@@ -285,7 +287,7 @@ async function waitForTxt(fqdn, value, zone, log) {
   throw new Error(`The TXT record ${fqdn} did not appear on all name servers within 10 minutes.`);
 }
 
-async function issueWithProvider({ domains, email, env, folder, providerId, ca = 'letsencrypt' }, log = () => {}) {
+async function issueWithProvider({ domains, email, env, folder, providerId, ca = 'letsencrypt', profile = '', replaces = '' }, log = () => {}) {
   const account = listProviders().find((p) => p.id === providerId);
   if (!account) throw new Error('The DNS provider for this certificate no longer exists.');
   const provider = dnsProviders[account.type];
@@ -296,11 +298,13 @@ async function issueWithProvider({ domains, email, env, folder, providerId, ca =
   const acme = getAcme();
   const authority = normalizeCa(ca);
   const client = new acme.Client(await acmeClientOptions(env, authority));
+  const chosen = await renewal.checkProfile(env, authority, profile);
+  renewal.orderOptions(client, { profile: chosen, replaces }, log);
   // RSA 2048 keeps the resulting PFX importable everywhere (incl. older Windows).
   const [certKey, csr] = await acme.crypto.createCsr({ commonName: domains[0], altNames: domains }, await acme.crypto.createPrivateRsaKey(2048));
   const created = new Map();
 
-  log(`Ordering a certificate from ${caLabel(authority)} (${env})…`);
+  log(`Ordering a certificate from ${caLabel(authority)} (${env})${chosen ? ' with the ' + chosen + ' profile' : ''}…`);
   const chain = await client.auto({
     csr,
     email,
@@ -493,6 +497,69 @@ async function rollout(cert, ids, { verify = false, automatic = false, retry = f
   if (errors.length) throw new Error(errors.join(' · '));
 }
 
+const EFFECTS = {
+  nginx: 'Uploads the four PEM files over SFTP, tests nginx and reloads it. Restores the previous files on failure.',
+  apache: 'Uploads the four PEM files over SFTP, tests Apache and reloads it. Restores the previous files on failure.',
+  sftp: 'Uploads cert, chain, fullchain and privkey PEM files over SFTP.',
+  script: 'Runs your deployment script with the certificate folder and domain.',
+  synology: 'Replaces the DSM certificate with this description.',
+  iis: 'Imports a PFX over SSH and rebinds the IIS HTTPS site.',
+  rds: 'Imports a PFX over SSH and assigns it to the RDS role.',
+  'winrm-iis': 'Imports a PFX over WinRM HTTPS and rebinds the IIS HTTPS site.',
+  'winrm-rds': 'Imports a PFX over WinRM HTTPS and assigns it to the RDS role.',
+  azure: 'Imports a new version into the Azure Key Vault certificate.',
+  cloudflare: 'Updates the existing Cloudflare custom certificate.',
+  fortigate: 'Imports a local certificate on the FortiGate.',
+  pfsense: 'Updates the certificate through the pfSense REST API.',
+  unifi: 'Replaces the UniFi Network keystore and restarts the service.',
+};
+
+function effect(kind) {
+  return EFFECTS[kind] || require('./destinations.json')[kind]?.note || 'Sends the certificate and private key to this destination.';
+}
+
+/**
+ * Describes what a deployment would change without contacting any server:
+ * which destinations receive the key, whether each already has this
+ * certificate, and local problems (names, chain, logins) that would fail it.
+ */
+function preview(cert, ids) {
+  const rows = destinations(cert);
+  const selected = Array.isArray(ids) && ids.length ? ids.map(id => rows.find(d => d.id === id)) : rows;
+  if (!selected.length || selected.some(d => !d)) throw new Error('Choose a saved destination.');
+  const info = certificateInfo(cert);
+  const blockers = [];
+  if (cert.revoked || cert.env === 'staging') blockers.push('Staging and revoked certificates cannot be deployed.');
+  let leaf, full;
+  try {
+    const dir = directory(cert);
+    leaf = new crypto.X509Certificate(fs.readFileSync(path.join(dir, 'cert.pem')));
+    full = fs.readFileSync(path.join(dir, 'fullchain.pem'));
+    if (!leaf.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(path.join(dir, 'privkey.pem'))))) blockers.push('The private key does not match the certificate.');
+  } catch { blockers.push('The certificate, chain or private key file is missing.'); leaf = null; }
+  if (leaf && Date.parse(leaf.validTo) <= Date.now()) blockers.push('The certificate has expired.');
+  const profiles = state.profiles();
+  const items = selected.map(dest => {
+    const warnings = [];
+    if (leaf) { try { delivery.validateBundle(leaf, full, dest); } catch (err) { warnings.push(friendlyError(err)); } }
+    if (dest.profileId && !profiles.some(p => p.id === dest.profileId)) warnings.push('The linked server profile no longer exists.');
+    else if (delivery.usesLogin(dest.kind) && !dest.profileId && !keychainGet(delivery.account(cert.id, dest.id, dest.kind))) warnings.push('The saved login for this destination is missing.');
+    if (dest.error) warnings.push('Last attempt failed: ' + dest.error);
+    return {
+      id: dest.id, kind: dest.kind, host: dest.host || '', target: dest.target || '',
+      change: !dest.fingerprint ? 'First deployment' : dest.fingerprint === info?.fingerprint ? 'Already has this certificate — sends it again' : 'Replaces an older certificate',
+      effect: effect(dest.kind),
+      verify: dest.endpoint ? 'Then checks that ' + dest.endpoint + ' serves this certificate.' : 'No live TLS check is configured.',
+      lastRun: dest.lastRun || null,
+      warnings,
+    };
+  });
+  return {
+    domain: cert.domains[0], fingerprint: info?.fingerprint || null, notAfter: info?.notAfter || null,
+    blockers, items, ready: !blockers.length && items.every(i => !i.warnings.length),
+  };
+}
+
 function deliver(cert, destinationId) {
   return locked(cert, c => rollout(c, destinationId ? [destinationId] : null));
 }
@@ -523,19 +590,34 @@ function attemptExport(cert, retry = false) {
   }
 }
 
-async function renew(cert, log) {
-  if (cert.revoked || cert.env === 'imported' || !cert.providerId) throw new Error('Select a DNS provider for an active certificate.');
+/** The ARI identifier of the certificate being replaced, when the CA supports ARI. */
+function replacesId(cert) {
+  if (!cert.ari || cert.ari.unsupported) return '';
+  try { return renewal.certIdentifier(fs.readFileSync(path.join(directory(cert), 'cert.pem'))); } catch { return ''; }
+}
+
+async function renew(cert, log, automatic = false) {
+  const adcs = cert.ca === 'adcs';
+  if (cert.revoked || (!adcs && (cert.env === 'imported' || !cert.providerId))) throw new Error('Select a DNS provider for an active certificate.');
   const folder = cert.env === 'staging' && !cert.isolated ? path.join(cert.folder, '.staging') : cert.folder;
+  const fingerprint = certificateInfo(cert)?.fingerprint || null;
   let result;
   try {
-    result = await module.exports.issueWithProvider({ ...cert, folder }, log);
+    result = adcs ? await require('./enrollment').renew(module.exports, cert, log)
+      : await module.exports.issueWithProvider({ ...cert, folder, replaces: replacesId(cert) }, log);
   } catch (err) {
     const error = friendlyError(err);
-    record(cert.id, 'Renewal', error, { lastRun: new Date().toISOString(), lastError: error });
-    return { cert, ok: false, error };
+    const renewRetry = automatic ? renewal.failedRetry(cert.renewRetry, fingerprint) : cert.renewRetry || null;
+    record(cert.id, 'Renewal', error, { lastRun: new Date().toISOString(), lastError: error, renewRetry },
+      renewRetry?.at ? 'Retry ' + renewRetry.at : '');
+    return { cert, ok: false, error, retryAt: renewRetry?.at || null };
+  }
+  if (result.pending) {
+    record(cert.id, 'Renewal requested', null, { lastRun: new Date().toISOString(), lastError: null, renewRetry: null }, result.detail || '');
+    return { cert, ok: true, pending: true, message: result.message };
   }
   cert = { ...cert, folder, isolated: true };
-  record(cert.id, 'Renewal', null, { folder, isolated: true, lastRun: new Date().toISOString(), lastError: null });
+  record(cert.id, 'Renewal', null, { folder, isolated: true, lastRun: new Date().toISOString(), lastError: null, renewRetry: null, ari: null });
   const errors = [];
   if (cert.pfx) {
     const error = attemptExport(cert);
@@ -560,14 +642,39 @@ function retryDue(task, info) {
   return task?.at && info?.fingerprint && task.fingerprint === info.fingerprint && Date.parse(task.at) <= Date.now();
 }
 
+/** Fetches the CA's renewal window for active ACME certificates that renew automatically. */
+async function refreshRenewalInfo(cert, info, messages) {
+  if (!cert.autoRenew || !info || cert.revoked || !['production', 'staging'].includes(cert.env)) return cert;
+  let pem;
+  try { pem = fs.readFileSync(path.join(directory(cert), 'cert.pem')); } catch { return cert; }
+  const { ari, early } = await renewal.refresh(module.exports, cert, pem, info.fingerprint);
+  if (early) messages.push(`${caLabel(cert.ca)} moved the renewal window forward to ${new Date(ari.start).toLocaleString()}.` +
+    (ari.explanationURL ? ' Details: ' + ari.explanationURL : ''));
+  return { ...cert, ari };
+}
+
+/** Whether to renew now: a due retry, the daily lifetime check, or a reached ARI moment. */
+function renewalWanted(cert, info, daily) {
+  if (!cert.autoRenew) return false;
+  if (cert.ca === 'adcs' && cert.adcsPending) return daily;
+  const retry = renewal.retryStatus(cert, info?.fingerprint || null);
+  if (retry) return retry === 'now';
+  if (!info) return daily;
+  // After the backoff is used up, failures wait for the daily check.
+  const exhausted = cert.renewRetry && cert.renewRetry.fingerprint === info.fingerprint;
+  const plan = renewal.renewAt(cert, info);
+  return plan.at.getTime() <= Date.now() && (daily || (plan.source === 'ari' && !exhausted));
+}
+
 async function scheduled(cert, daily, log, results, messages) {
   if (cert.revoked) return;
   const info = certificateInfo(cert);
-  const renewing = daily && cert.autoRenew && isDue(info);
-  if (renewing) {
-    const result = await renew(cert, log);
+  cert = await refreshRenewalInfo(cert, info, messages);
+  if (renewalWanted(cert, info, daily)) {
+    const result = await renew(cert, log, true);
     results.push(result);
-    messages.push(result.ok ? 'Renewed until ' + new Date(result.notAfter).toLocaleDateString() : result.error);
+    messages.push(result.pending ? result.message : result.ok ? 'Renewed until ' + new Date(result.notAfter).toLocaleDateString() :
+      result.error + (result.retryAt ? ' — retrying ' + new Date(result.retryAt).toLocaleString() : ''));
   } else {
     if (cert.pfx && retryDue(cert.exportRetry, info)) messages.push(attemptExport(cert, true) || 'PFX export recovered.');
     const ids = destinations(cert).filter(d => retryDue(d.retry, info)).map(d => d.id);
@@ -662,7 +769,7 @@ async function syncSchedulerAsync() {
 }
 
 module.exports = {
-  DATA_DIR, schedulerWanted, attemptExport, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
+  DATA_DIR, schedulerWanted, renewal, renewalWanted, attemptExport, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
   normalizeCa,
   caLabel,
@@ -682,7 +789,7 @@ module.exports = {
   certificateInfo,
   issueWithProvider,
   renewCertificate,
-  renewDue, deliver, destinations, configureDestination, checkRemote, exportPfx,
+  renewDue, deliver, preview, destinations, configureDestination, checkRemote, exportPfx,
   notify,
   syncScheduler,
   syncSchedulerAsync,

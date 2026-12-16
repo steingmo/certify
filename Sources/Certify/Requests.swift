@@ -34,6 +34,7 @@ struct RequestView: View {
     @State private var folder = ""
     @State private var provider = ""
     @State private var renew = true
+    @State private var profile = ""
     @State private var order = ""
     @State private var records: [JSON] = []
     @State private var checked = ""
@@ -50,7 +51,7 @@ struct RequestView: View {
         library.perform("Requesting certificate…") {
             let env = ca == "zerossl" ? "production" : environment
             let body: JSON = ["domains": domains, "email": email, "ca": ca, "environment": env,
-                              "saveFolder": folder, "providerId": provider, "autoRenew": !provider.isEmpty && renew]
+                              "saveFolder": folder, "providerId": provider, "autoRenew": !provider.isEmpty && renew, "profile": profile]
             let result = try await library.api(provider.isEmpty ? "order" : "auto-issue", body)
             if provider.isEmpty {
                 records = result.rows("records")
@@ -85,6 +86,8 @@ struct RequestView: View {
                             Button("Open Settings…") { library.page = .preferences }.buttonStyle(.link)
                         }
                     }
+                    ProfilePicker(profile: $profile, ca: ca, environment: ca == "zerossl" ? "production" : environment)
+                        .onChange(of: ca) { _ in profile = "" }
                     HStack {
                         FormInput("Save folder", text: $folder, hint: "Application Support/Certify/certs")
                         Button("Choose…") { if let path = chooseFile(folder: true) { folder = path } }

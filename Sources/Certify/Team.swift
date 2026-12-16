@@ -105,12 +105,13 @@ private struct EnrollmentView: View {
     @State private var domains = ""
     @State private var user = ""
     @State private var password = ""
+    @State private var renew = true
     @State private var confirm = false
     @State private var discard = ""
     private var pending: [JSON] { library.team.rows("pending") }
     private func submit(_ id: String = "", remove: Bool = false) {
         let data: JSON = ["id":id,"discard":remove,"host":host,"ca":ca,"template":template,
-                          "domains":domains,"user":user,"password":remove ? "" : password]
+                          "domains":domains,"user":user,"password":remove ? "" : password,"autoRenew":!remove && renew]
         password = ""
         library.perform("Updating AD CS request…") {
             library.notice = try await library.api("team/enroll",data).string("message")
@@ -118,7 +119,7 @@ private struct EnrollmentView: View {
     }
     var body: some View {
         Section("Request an internal certificate") {
-            Text("Connect directly to the issuing CA over WinRM HTTPS. The RSA key stays on this Mac. Use a server template that accepts DNS names in the request. Issued certificates use manual renewal.").foregroundStyle(.secondary)
+            Text("Connect directly to the issuing CA over WinRM HTTPS. The RSA key stays on this Mac. Use a server template that accepts DNS names in the request.").foregroundStyle(.secondary)
             FormInput("CA server",text:$host,hint:"ca.example.com:5986")
             FormInput("CA common name",text:$ca,hint:"Contoso Issuing CA")
             FormInput("Template short name",text:$template,hint:"WebServer")
@@ -126,7 +127,10 @@ private struct EnrollmentView: View {
         }
         Section("Windows credentials for submission or retrieval") {
             FormInput("Windows username",text:$user,hint:"user@example.com")
-            FormInput("Password",text:$password,hint:"Used once",secure:true)
+            FormInput("Password",text:$password,hint:renew ? "Stored in the Keychain for renewal" : "Used once",secure:true)
+            Toggle("Renew automatically",isOn:$renew)
+            Text(renew ? "Certify stores this login in the Keychain and requests a replacement when a third of the lifetime remains." : "You'll request a replacement yourself before expiry.")
+                .font(.callout).foregroundStyle(.secondary)
             Button("Review request…") { confirm = true }.buttonStyle(.borderedProminent)
                 .disabled([user,password,host,ca,template,domains].contains(""))
                 .alert("Submit to Microsoft AD CS?",isPresented:$confirm) {

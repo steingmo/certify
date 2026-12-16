@@ -65,6 +65,46 @@ const state = {
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+/* ------------------------------------------------ 4.3 renewal helpers */
+const PROFILE_NOTES = {
+  '': 'The certificate authority’s default, currently 90-day certificates for most CAs.',
+  classic: '90-day certificates with the long-standing defaults.',
+  tlsserver: 'Server-only certificates following the newer baseline. Let’s Encrypt plans to shorten lifetimes through this profile first.',
+  shortlived: 'Six-day certificates. Use only with automatic renewal and deployment; Certify then renews several times a week.',
+};
+const when = t => t ? new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+
+/** Fills a <select> with the profiles the CA advertises and keeps its hint in sync. */
+async function loadProfiles(select, hint, ca, env, current = '') {
+  if (!select) return;
+  const describe = () => { if (hint) hint.textContent = PROFILE_NOTES[select.value] ?? 'Offered by this certificate authority.'; };
+  select.onchange = describe;
+  select.innerHTML = '<option value="">Default</option>' + (current ? `<option value="${esc(current)}">${esc(current)}</option>` : '');
+  select.value = current;
+  describe();
+  try {
+    const { profiles = [], error } = await api(`acme-profiles?ca=${encodeURIComponent(ca)}&env=${encodeURIComponent(env)}`);
+    const names = profiles.map(p => p.name);
+    if (current && !names.includes(current)) names.push(current);
+    select.innerHTML = '<option value="">Default</option>' + names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    select.value = current;
+    describe();
+    if (error && hint) hint.textContent = 'Could not load profiles: ' + error;
+  } catch (err) { if (hint) hint.textContent = 'Could not load profiles: ' + err.message; }
+}
+
+/** When the certificate renews next and why, plus retry and approval state. */
+function renewalHtml(c) {
+  const parts = [];
+  if (c.autoRenew && c.renewAt) parts.push(`<div>${icon('clock-3',15)} Renews around <strong>${esc(when(c.renewAt))}</strong>, based on ${c.renewSource === 'ari' ? 'the renewal window suggested by the certificate authority' : 'two-thirds of the certificate’s lifetime'}.</div>`);
+  if (c.renewalWindow) parts.push(`<div class="row-sub">Suggested window: ${esc(when(c.renewalWindow.start))} – ${esc(when(c.renewalWindow.end))}${c.renewalWindow.explanationURL ? ` · <a href="${esc(c.renewalWindow.explanationURL)}" target="_blank" rel="noreferrer">Why it changed</a>` : ''}</div>`);
+  if (c.renewRetry) parts.push(c.renewRetry.at
+    ? `<div class="status-orange">Renewal failed. Retry ${c.renewRetry.count || 1} of 5 at ${esc(when(c.renewRetry.at))}.</div>`
+    : '<div class="status-red">Renewal retries used up. Certify tries again at the next daily check.</div>');
+  if (c.adcsPending) parts.push(`<div class="status-orange">Renewal request #${esc(c.adcsPending.requestId)} awaits approval on the CA.</div>`);
+  return parts.length ? `<div class="field renewal-plan">${parts.join('')}</div>` : '';
+}
+
 function certDays(c) {
   if (!c.notAfter) return null;
   return Math.ceil((Date.parse(c.notAfter) - Date.now()) / 86400000);
@@ -478,7 +518,7 @@ function renderDashboard(root) {
       <section class="inventory">
         <div class="inventory-bar">
           <h2>Inventory <span id="result-count"></span></h2>
-          <label class="searchbox">${icon('search',17)}<input type="search" id="dash-search" aria-label="Search certificates" placeholder="Search domain or provider" value="${esc(state.query)}" />
+          <label class="searchbox">${icon('search',17)}<input type="search" id="dash-search" aria-label="Search certificates" placeholder="Search domain, tag, note or provider" value="${esc(state.query)}" />
             <kbd>Ctrl K</kbd>
           </label>
         </div>
@@ -503,7 +543,7 @@ function renderDashboard(root) {
   const search = root.querySelector('#dash-search');
   function updateRows() {
     const matches = filters.find(([id]) => state.filter === id)[3];
-    const rows = inventory.filter(c => matches(c) && [...(c.domains || []), c.provider, c.env, c.ca]
+    const rows = inventory.filter(c => matches(c) && [...(c.domains || []), ...(c.tags || []), c.notes, c.provider, c.env, c.ca]
       .join(' ').toLowerCase().includes(state.query.trim().toLowerCase()));
     root.querySelector('#result-count').textContent = rows.length;
     results.innerHTML = rows.length ? `
@@ -512,7 +552,7 @@ function renderDashboard(root) {
         const status = certStatus(c);
         const days = certDays(c);
         const domain = c.domains?.[0] || 'Unknown';
-        const details = c.env === 'imported' ? 'Imported' : [c.env === 'staging' ? 'Staging' : c.ca === 'zerossl' ? 'ZeroSSL' : 'Let’s Encrypt', c.provider || 'Manual'].join(' · ');
+        const details = [c.ca === 'adcs' ? 'Microsoft AD CS' : c.env === 'imported' ? 'Imported' : [c.env === 'staging' ? 'Staging' : c.ca === 'zerossl' ? 'ZeroSSL' : 'Let’s Encrypt', c.provider || 'Manual'].join(' · '), ...(c.tags || [])].join(' · ');
         return `<button class="inventory-row" draggable="true" data-cert="${esc(c.id)}">
           <span class="domain-cell"><span class="domain-icon">${icon('shield-check',20)}</span>
           <span><strong title="${esc(domain)}">${esc(domain)}</strong><small>${esc(details)}</small></span></span>
@@ -571,6 +611,9 @@ function renderCertModal() {
         <div class="field"><label>Expires</label><div>${esc(cert.notAfter ? new Date(cert.notAfter).toLocaleString() : 'Unknown')}</div></div>
       </div>
       <div class="field"><label>Folder</label><div class="row-sub">${esc(cert.outDir || '')}</div></div>
+      <div class="field"><label>Tags</label><input type="text" id="m-tags" value="${esc((cert.tags || []).join(', '))}" placeholder="Customer A, production, web" /><div class="hint">Separate tags with commas. Dashboard search finds tags and notes.</div></div>
+      <div class="field"><label>Notes</label><textarea id="m-notes" rows="3" placeholder="Owner, purpose, where it is installed…">${esc(cert.notes || '')}</textarea></div>
+      <button class="btn" id="m-save-notes">Save tags and notes</button>
       <div class="flex-row" style="margin-top:14px">
         ${cert.revoked ? '' : '<button class="btn" id="versions">Previous versions…</button>'}
         <button class="btn" id="m-open" >Show in Explorer</button>
@@ -582,8 +625,26 @@ function renderCertModal() {
       </div>
     `;
   } else if (tab === 'automation') {
-    bodyHtml = `
+    const adcs = cert.ca === 'adcs';
+    const target = cert.adcs || {};
+    bodyHtml = adcs && !cert.revoked ? `
+      <h3>Automatic AD CS renewal</h3>
+      <p class="row-sub">Certify submits a new request with a new key when a third of the lifetime remains. Requests that need approval are retrieved daily. The Windows login is stored with Windows data protection.</p>
       <div class="grid-2">
+        <div class="field"><label>CA server</label><input type="text" id="m-adcs-host" value="${esc(target.host || '')}" placeholder="ca.example.com:5986" /></div>
+        <div class="field"><label>CA common name</label><input type="text" id="m-adcs-ca" value="${esc(target.ca || '')}" placeholder="Contoso Issuing CA" /></div>
+        <div class="field"><label>Template short name</label><input type="text" id="m-adcs-template" value="${esc(target.template || 'WebServer')}" placeholder="WebServer" /></div>
+        <div class="field"><label>Windows username</label><input type="text" id="m-adcs-user" placeholder="${cert.autoRenew ? 'Saved — enter to replace' : 'user@example.com'}" /></div>
+        <div class="field"><label>Windows password</label><input type="password" id="m-adcs-password" placeholder="${cert.autoRenew ? 'Saved — enter to replace' : 'Stored for renewal'}" /></div>
+      </div>
+      ${renewalHtml(cert)}
+      <div class="flex-row">
+        <button class="btn btn-primary" id="m-adcs-save">${cert.autoRenew ? 'Save changes' : 'Turn on automatic renewal'}</button>
+        ${cert.autoRenew ? '<button class="btn" id="m-renew-adcs">Renew now</button><button class="btn btn-danger" id="m-adcs-off">Turn off</button>' : ''}
+      </div>
+      <hr />` : '';
+    bodyHtml += `
+      <div class="grid-2" ${adcs ? 'hidden' : ''}>
         <div class="field">
           <label>DNS provider</label>
           <select id="m-provider">
@@ -597,7 +658,10 @@ function renderCertModal() {
         <div class="field"><label>Monitor TLS endpoint</label><input type="text" id="m-monitor" value="${esc(cert.monitor || '')}" placeholder="www.example.com:443" /></div>
         <div class="field"><label>Expiry reminders (days)</label><input type="text" id="m-reminders" value="${esc((cert.reminders || [cert.warnDays || 30]).join(', '))}" placeholder="30, 14, 7, 1" /></div>
       </div>
-      <div class="field"><label><input type="checkbox" id="m-autorenew" ${cert.autoRenew ? 'checked' : ''} /> Enable automatic renewal</label></div>
+      <div class="field" ${adcs ? 'hidden' : ''}><label><input type="checkbox" id="m-autorenew" ${cert.autoRenew ? 'checked' : ''} /> Enable automatic renewal</label></div>
+      ${cert.env !== 'imported' && !cert.revoked ? `<div class="field"><label>Certificate profile</label><select id="m-profile"></select><div class="hint" id="m-profile-hint"></div></div>
+      <p class="row-sub">Certify checks every 15 minutes for the certificate authority’s renewal window, and daily at the scheduled time. Failed renewals retry after 1, 2, 4, 8 and 16 hours.</p>
+      ${renewalHtml(cert)}` : ''}
       <div class="flex-row">
         <button class="btn btn-primary" id="m-save-auto">Save automation</button>
         ${cert.monitor ? `<button class="btn" id="m-check-tls">Check TLS now</button>` : ''}
@@ -738,8 +802,39 @@ function renderCertModal() {
       reminders,
       warnDays: Number(reminders.split(',')[0]) || 0,
       autoRenew: document.getElementById('m-autorenew').checked,
+      ...(document.getElementById('m-profile') && { profile: document.getElementById('m-profile').value }),
     });
     state.notice = 'Automation settings saved.';
+  });
+
+  loadProfiles(document.getElementById('m-profile'), document.getElementById('m-profile-hint'), cert.ca || 'letsencrypt', cert.env, cert.profile || '');
+
+  const saveNotes = document.getElementById('m-save-notes');
+  if (saveNotes) saveNotes.onclick = () => perform('Saving tags and notes…', async () => {
+    await api(`manage/${cert.id}/annotate`, { tags: document.getElementById('m-tags').value, notes: document.getElementById('m-notes').value });
+    state.notice = 'Tags and notes saved.';
+  });
+
+  const adcsSave = document.getElementById('m-adcs-save');
+  if (adcsSave) adcsSave.onclick = () => {
+    const input = { autoRenew: true, host: document.getElementById('m-adcs-host').value.trim(), ca: document.getElementById('m-adcs-ca').value.trim(),
+      template: document.getElementById('m-adcs-template').value.trim(), user: document.getElementById('m-adcs-user').value.trim(),
+      password: document.getElementById('m-adcs-password').value };
+    document.getElementById('m-adcs-password').value = '';
+    perform('Saving AD CS renewal…', async () => {
+      await api(`manage/${cert.id}/adcs-renewal`, input);
+      state.notice = 'Automatic AD CS renewal is on.';
+    });
+  };
+  const adcsOff = document.getElementById('m-adcs-off');
+  if (adcsOff) adcsOff.onclick = () => perform('Turning off renewal…', async () => {
+    await api(`manage/${cert.id}/adcs-renewal`, { autoRenew: false });
+    state.notice = 'Automatic AD CS renewal is off.';
+  });
+  const adcsRenew = document.getElementById('m-renew-adcs');
+  if (adcsRenew) adcsRenew.onclick = () => perform('Renewing through AD CS…', async () => {
+    const result = await api(`certificates/${cert.id}/renew`, {});
+    state.notice = result?.message || 'Certificate renewed.';
   });
 
   const checkTls = document.getElementById('m-check-tls');
@@ -770,6 +865,7 @@ function renderRequest(root) {
         <div class="field"><label>Environment</label><select id="req-env"><option value="staging">Staging (test)</option><option value="production">Production</option></select></div>
       </div>
       <div class="hint" id="req-ca-hint" style="margin-bottom:12px"></div>
+      <div class="field"><label>Certificate profile</label><select id="req-profile"><option value="">Default</option></select><div class="hint" id="req-profile-hint"></div></div>
       </div><div class="card" ${state.pendingOrder ? 'hidden' : ''}><h2><span class="step">2</span>Verification and renewal</h2>
       <div class="grid-2">
         <div class="field"><label>Contact email</label><input type="email" id="req-email" placeholder="admin@example.com" /></div>
@@ -818,6 +914,11 @@ function renderRequest(root) {
       hint.textContent = envEl.value === 'staging' ? 'Test your setup without issuing a trusted certificate. Choose Production for a live server.' : 'Production issues a trusted certificate and counts toward issuance limits.';
     }
     document.getElementById('req-submit').disabled = ca === 'zerossl' && !state.zerosslConfigured;
+    const profile = root.querySelector('#req-profile');
+    if (profile.dataset.source !== ca + envEl.value) {
+      profile.dataset.source = ca + envEl.value;
+      loadProfiles(profile, root.querySelector('#req-profile-hint'), ca, ca === 'zerossl' ? 'production' : envEl.value, profile.value);
+    }
   };
   const dns = root.querySelector('#req-provider');
   const renew = root.querySelector('#req-autorenew');
@@ -850,6 +951,7 @@ function renderRequest(root) {
       saveFolder: document.getElementById('req-folder').value.trim(),
       providerId,
       autoRenew: document.getElementById('req-autorenew').checked,
+      profile: document.getElementById('req-profile').value,
     };
     const res = await api(providerId ? 'auto-issue' : 'order', body);
     if (providerId) {
@@ -880,12 +982,27 @@ function renderRequest(root) {
 /* ----------------------------------------------------- Deployments */
 async function deploy(cert, targets) {
   if (state.busy || !targets.length) return;
-  const items = targets.map(d => [d.host, d.target].filter(Boolean).join(' · '));
-  const accepted = await ask('Deploy ' + cert.domains[0] + '?', `
-    <p>This sends your certificate and private key to the following destinations.</p>
-    <ul>${items.map(item => `<li class="row-sub">${esc(item)}</li>`).join('')}</ul>`,
+  let plan;
+  try { plan = await api(`manage/${cert.id}/preview`, { ids: targets.map(d => d.id) }); }
+  catch (err) { showError(err); return; }
+  plan = { blockers: plan?.blockers || [], items: plan?.items || [], ready: !!plan?.ready };
+  const blocked = plan.blockers.length > 0;
+  const question = ask('Deploy ' + cert.domains[0] + '?', `
+    <p>Each destination below receives the certificate and its private key.</p>
+    ${plan.blockers.map(b => `<p class="status-red">${icon('triangle-alert',15)} ${esc(b)}</p>`).join('')}
+    <div class="list preview-list">${plan.items.map(item => `
+      <div class="row-item"><div>
+        <div class="row-title">${item.warnings.length ? icon('triangle-alert',15) : icon('circle-check',15)} ${esc(DEST_NAMES[item.kind] || item.kind)} · ${esc([item.host, item.target].filter(Boolean).join(' · '))}</div>
+        <div><strong>${esc(item.change)}</strong></div>
+        <div class="row-sub">${esc(item.effect)}</div>
+        <div class="row-sub">${esc(item.verify)}</div>
+        ${item.warnings.map(w => `<div class="status-orange">${esc(w)}</div>`).join('')}
+      </div></div>`).join('')}</div>
+    ${!blocked && !plan.ready ? '<p class="status-orange">Review the warnings before deploying.</p>' : ''}`,
     'Deploy to ' + targets.length + (targets.length === 1 ? ' destination' : ' destinations'));
-  if (!accepted) return;
+  if (blocked) document.querySelector('#question button[value=accept]').disabled = true;
+  const accepted = await question;
+  if (!accepted || blocked) return;
   await perform('Deploying certificate…', async () => {
     await api(`manage/${cert.id}/batch`, { ids: targets.map(d => d.id) });
     state.notice = 'Deployment complete.';
@@ -1279,14 +1396,15 @@ function renderTeam(root) {
     };
   } else if (tab===1) {
     body.innerHTML=`<section class="card"><h2>Request an internal certificate</h2>
-      <p class="row-sub">Connect directly to the issuing CA over WinRM HTTPS. The RSA key stays here. Use a server template that accepts DNS names in the request. Issued certificates use manual renewal.</p>
+      <p class="row-sub">Connect directly to the issuing CA over WinRM HTTPS. The RSA key stays here. Use a server template that accepts DNS names in the request.</p>
       <div class="grid-2">${field('CA server','ca-host','ca.example.com:5986')}${field('CA common name','ca-name','Contoso Issuing CA')}${field('Template short name','ca-template','WebServer')}${field('DNS names','ca-names','app.example.com, internal.example.com')}</div>
       <h3>Windows credentials for submission or retrieval</h3>
-      <div class="grid-2">${field('Windows username','ca-user','user@example.com')}${field('Windows password','ca-password','Used once','password')}</div>
+      <div class="grid-2">${field('Windows username','ca-user','user@example.com')}${field('Windows password','ca-password','Stored for renewal when automatic renewal is on','password')}</div>
+      <div class="field"><label><input type="checkbox" id="ca-renew" checked> Renew automatically</label><div class="hint">Stores this login with Windows data protection and requests a replacement when a third of the lifetime remains.</div></div>
       <button class="btn btn-primary" id="enroll">Review request…</button></section>
       <section class="card"><h2>Pending approval</h2>${pending.map((p,i)=>`<div class="care-row">${esc(p.names.join(', '))} · ${esc(p.host)} · #${p.requestId} <button class="btn" data-get="${i}">Retrieve</button> <button class="btn" data-discard="${i}">Discard…</button></div>`).join('')||'No pending requests.'}</section>`;
     const enroll=async(p,discard=false)=>{
-      const data=p?{id:p.id,discard}:{host:value('ca-host'),ca:value('ca-name'),template:value('ca-template'),domains:value('ca-names')};
+      const data=p?{id:p.id,discard}:{host:value('ca-host'),ca:value('ca-name'),template:value('ca-template'),domains:value('ca-names'),autoRenew:byId('ca-renew').checked};
       if (!p && !await ask('Submit to Microsoft AD CS?', '<p>'+esc(data.domains+' → '+data.host+' · '+data.ca+' · '+data.template)+'</p>', 'Submit')) return;
       if (discard && !await ask('Discard local request?', '<p>This deletes the pending private key. The CA request stays in place.</p>', 'Discard')) return;
       if (!discard) {data.user=value('ca-user');data.password=byId('ca-password').value;}
