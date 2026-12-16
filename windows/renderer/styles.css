@@ -7,16 +7,14 @@
   --green: #08724c; --orange: #9a5509; --red: #bb3649; --radius: 12px;
   --shadow: 0 2px 4px #0c294405, 0 1px 2px #0c294405;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
+:root.dark {
     color-scheme: dark;
     --bg: #101a27; --surface: #192637; --surface-alt: #152132; --text: #edf5fc;
     --muted: #a4b6c9; --border: #52677e; --border-subtle: #304156;
     --accent: #58dac6; --accent-hover: #84ebde; --accent-soft: #1d423f;
     --green: #64dcaf; --orange: #ffbe69; --red: #ff8a94;
   }
-  .btn.btn-primary, .segmented button.active { color: #092720; }
-}
+.dark .btn.btn-primary, .dark .segmented button.active { color: #092720; }
 * { box-sizing: border-box; }
 html, body {
   margin: 0; height: 100%;
@@ -286,3 +284,8 @@ dialog .flex-row { justify-content: flex-end; margin-top: 20px; }
   .metrics button { padding: 13px; }
   .inventory-row { gap: 8px; padding-inline: 14px; }
 }
+
+.care-row {padding:14px 0; border-top:1px solid var(--border-subtle); overflow-wrap:anywhere}
+.care-row progress {display:block; width:100%; height:9px; margin:8px 0; accent-color:var(--accent)}
+#targets {display:grid; gap:6px; width:100%}
+#targets:empty {display:none}

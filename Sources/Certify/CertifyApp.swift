@@ -84,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct Workspace: View {
+    @AppStorage("appearance") private var appearance = "System"
     @EnvironmentObject var library: Library
     var body: some View {
         NavigationSplitView {
@@ -93,6 +94,7 @@ struct Workspace: View {
             VStack(spacing: 0) {
                 Group {
                     switch library.page ?? .dashboard {
+                    case .health: ActionCenter()
                     case .dashboard: Dashboard()
                     case .request: RequestView()
                     case .deployments: DeploymentsView()
@@ -113,6 +115,7 @@ struct Workspace: View {
         .sheet(item: $library.selection) { cert in
             CertificateView(initial: cert).environmentObject(library).tint(Color.certifyAccent).modifier(Errors(inSheet: true))
         }
+        .preferredColorScheme(appearance == "System" ? nil : appearance == "Dark" ? .dark : .light)
         .modifier(Errors())
         .task(id: library.page) {
             var first = true

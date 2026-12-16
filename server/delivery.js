@@ -210,9 +210,11 @@ async function deploy(cert, auto, execute = run) {
   const dir = auto.directory(cert);
   const read = file => fs.readFileSync(path.join(dir, file));
   const leaf = new crypto.X509Certificate(read('cert.pem'));
+  if (!fs.existsSync(path.join(dir, 'privkey.pem'))) throw new Error('Missing private key. Import the certificate with its matching key before deploying.');
   const key = read('privkey.pem');
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||
       new crypto.X509Certificate(read('fullchain.pem')).fingerprint256 !== leaf.fingerprint256) throw new Error('Check certificate validity and key before deploying.');
+  validateBundle(leaf, read('fullchain.pem'), cert.delivery);
   if (kind === 'script') return execute(target, [dir, cert.domains[0]]);
   if (kind === 'synology') return synology(host, target, dir, serviceLogin(cert, cert.delivery, auto));
   if (isWinrm(kind)) {
@@ -304,3 +306,59 @@ async function alert(auto, message, test = false) {
 }
 
 module.exports = { preflight, activate, account, validate, deploy, monitor, endpoint, alert, isWinrm, usesLogin };
+
+async function discover(cert, dest, auto) {
+  const { kind, host, user, password } = dest;
+  if (!isWinrm(kind)) throw new Error('Select a WinRM connection.');
+  validate({ host, kind, target: kind === 'winrm-iis' ? 'test.example' : 'RDGateway' });
+  const previous = auto.destinations(cert).find(d => d.host === host && d.id === dest.destinationId && d.kind === kind);
+  const login = dest.profileId ? serviceLogin(cert, dest, auto) :
+    user && password ? { user, password } : previous && serviceLogin(cert, previous, auto);
+  if (!login) throw new Error('Enter your Windows username and password or choose a saved profile.');
+  const query = kind === 'winrm-iis' ? `
+    Import-Module WebAdministration
+    $rows = @(foreach ($site in Get-Website) {
+      foreach ($b in $site.bindings.Collection) {
+        if ($b.protocol -eq 'https') {
+          $name = ($b.bindingInformation -split ':')[-1]
+          [pscustomobject]@{target=$name; label=($site.name + ' · ' + $b.bindingInformation)}
+        }
+      }
+    })` : `
+    Import-Module RemoteDesktop
+    $rows = @(Get-RDCertificate | ForEach-Object {
+      [pscustomobject]@{target=[string]$_.Role; label=([string]$_.Role + ' · ' + $_.Subject)}
+    })`;
+  const { stdout } = await winrm.runPowerShell(host, login, "$ErrorActionPreference='Stop'; $WarningPreference='SilentlyContinue';" +
+    query + '\n[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $rows -Compress)))');
+  const rows = JSON.parse(Buffer.from(stdout.trim(), 'base64').toString());
+  return rows.map(({target, label}) => {
+    let available = !!target && rows.filter(r => r.target.toLowerCase() === target.toLowerCase()).length === 1;
+    try { validate({kind,host,target}); } catch { available = false; }
+    return { target, label, available };
+  });
+}
+
+function validateBundle(leaf, full, dest) {
+  if (Date.parse(leaf.validFrom) > Date.now()) throw new Error('Certificate is not valid yet. Check your clock.');
+  const names = [];
+  if (['iis','winrm-iis'].includes(dest.kind)) names.push(dest.target);
+  if (dest.endpoint) names.push(endpoint(dest.endpoint).host);
+  for (const host of names) {
+    if (!(require('node:net').isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host)))
+      throw new Error('Certificate does not cover ' + host + '. Check the binding or verification address.');
+  }
+  const chain = require('acme-client').crypto.splitPemChain(full.toString()).map(p => new crypto.X509Certificate(p));
+  for (let i = 1; i < chain.length; i++) {
+    const ca = chain[i], child = chain[i-1];
+    if (!ca.ca || !child.checkIssued(ca) || !child.verify(ca.publicKey) ||
+        Date.parse(ca.validFrom) > Date.now() || Date.parse(ca.validTo) <= Date.now())
+      throw new Error('Invalid certificate chain. Check intermediate order and validity.');
+  }
+  const last = chain.at(-1);
+  if (last.subject !== last.issuer && /CA Issuers - URI:/.test(last.infoAccess || '') &&
+      !tls.rootCertificates.some(p => { const ca = new crypto.X509Certificate(p); return last.checkIssued(ca) && last.verify(ca.publicKey); }))
+    throw new Error('Incomplete chain. Include the issuing intermediate or private root certificate.');
+}
+module.exports.discover = discover;
+module.exports.validateBundle = validateBundle;

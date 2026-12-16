@@ -619,3 +619,84 @@ test('Windows PFX decoder reads encrypted bundles without an OpenSSL executable'
   assert(leaf.checkPrivateKey(crypto.createPrivateKey(decoded)));
   assert.throws(() => decodePfx(encrypted, 'wrong'), /password/);
 });
+
+test('archive round-trip, wrong password and tampering, no external hooks', async () => {
+  const ops = require('./operations');
+  const state = require('./state');
+  const saved = auto.listCertificates();
+  const tmp = fs.mkdtempSync(path.join(root,'vault-'));
+  const source = { ...cert, folder: tmp, id: crypto.randomUUID(), reminders: [10],
+    destinations: [{ kind:'script',target:'/bin/false' }, { kind:'sftp', host:'server', target:'/srv' }] };
+  auto.writeCertFiles(tmp,domains,key,pem);
+  state.write('certificates.json',[source]);
+  try {
+    const input = {file:path.join(tmp,'backup.certify'),password:'test-only-password'};
+    await ops.archive(auto,{...input,action:'backup'});
+    const data = fs.readFileSync(input.file);
+    assert(!data.includes('PRIVATE KEY'));
+    await assert.rejects(ops.archive(auto,{...input,action:'restore',password:'wrong-password'}),/Incorrect/);
+    await ops.archive(auto,{...input,action:'restore'});
+    const restored = auto.listCertificates()[1];
+    assert.equal(restored.env,'imported');
+    assert.equal(restored.autoRenew,false);
+    assert.equal(restored.destinations.length,1);
+    assert.equal(restored.destinations[0].kind,'sftp');
+    assert.notEqual(restored.folder,source.folder);
+    assert.equal(auto.certificateInfo(restored).fingerprint,auto.certificateInfo(source).fingerprint);
+    assert(new crypto.X509Certificate(pem).checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(path.join(auto.directory(restored),'privkey.pem')))));
+    data[45] ^= 1;
+    fs.writeFileSync(input.file,data);
+    await assert.rejects(ops.archive(auto,{...input,action:'restore'}),/damaged/);
+    assert.equal(auto.listCertificates().length,2);
+  } finally { state.write('certificates.json',saved); }
+});
+
+test('rollback binds approval to both fingerprints and clears old retries', async () => {
+  const ops = require('./operations');
+  const folder = fs.mkdtempSync(path.join(root,'rollback-'));
+  auto.writeCertFiles(folder,domains,key,pem);
+  const c = auto.addCertificate({folder,domains,env:'imported',destinations:[{retry:{count:1}}]});
+  const first = auto.certificateInfo(c).fingerprint;
+  const next = execFileSync('/usr/bin/openssl',['req','-key',keyFile,'-new','-x509','-config',config,'-subj','/CN=example.org','-days','180']);
+  auto.writeCertFiles(folder,domains,key,next.toString());
+  const v = ops.versions(auto,c)[0];
+  assert.equal(v.fingerprint,first);
+  assert.throws(()=>ops.rollback(auto,c,{...v,before:first}),/changed/);
+  ops.rollback(auto,c,{...v,before:auto.certificateInfo(c).fingerprint});
+  assert.equal(auto.certificateInfo(c).fingerprint,first);
+  assert.equal(auto.listCertificates().find(x=>x.id===c.id).destinations[0].retry,null);
+});
+
+test('discovery lists only unique selectable bindings, wrong endpoint rejected before deployment',async t=>{
+  const winrm = require('./winrm');
+  const rows = ['www.example.org','other.example.org','other.example.org',''].map(target=>({target,label:target}));
+  t.mock.method(winrm,'runPowerShell',async (host,login,script)=>{
+    assert.match(script,/Get-Website/);
+    return {stdout:Buffer.from(JSON.stringify(rows)).toString('base64')};
+  });
+  const targets = await delivery.discover(cert,{kind:'winrm-iis',host:'test.example.org',user:'user',password:'test'},auto);
+  assert.deepEqual(targets.map(d=>d.available),[true,false,false,false]);
+  const leaf = new crypto.X509Certificate(pem);
+  delivery.validateBundle(leaf,pem,{kind:'iis',target:'www.example.org'});
+  assert.throws(()=>delivery.validateBundle(leaf,pem,{kind:'iis',target:'foo.www.example.org'}),/does not cover/);
+  assert.throws(()=>delivery.validateBundle(leaf,pem+'\n'+pem,{kind:'sftp'}),/chain/);
+});
+
+test('independent website checks persist results, deduplicate alerts and track a healthy run',async t=>{
+  const ops = require('./operations');
+  const state = require('./state');
+  const host = 'web.example.org';
+  state.write('websites.json',[{host}]);
+  assert(auto.schedulerWanted());
+  const monitor = t.mock.method(delivery,'monitor',async()=>{throw new Error('TLS issue')});
+  const alert = t.mock.method(delivery,'alert',async()=>{});
+  await ops.checkSite(auto,host,true);
+  await ops.checkSite(auto,host,true);
+  assert.equal(alert.mock.callCount(),1);
+  monitor.mock.mockImplementation(async()=>({validUntil:new Date(Date.now()+30*86400000),fingerprint:'current'}));
+  await ops.checkSite(auto,host,true);
+  await ops.background({...auto,renewDue:async()=>[],listCertificates:()=>[]},()=>{});
+  assert(ops.health(auto).heartbeat.success);
+  assert(!ops.sites()[0].error);
+  state.write('websites.json',[]);
+});

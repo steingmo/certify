@@ -2,6 +2,7 @@
 const PAGES = [
   { id: 'dashboard', label: 'Certificates' },
   { id: 'request', label: 'New certificate' },
+  { id: 'health', label: 'Action center' },
   { id: 'deployments', label: 'Deployments' },
   { id: 'providers', label: 'DNS providers' },
   { id: 'servers', label: 'Servers' },
@@ -12,7 +13,7 @@ const PAGES = [
   { id: 'preferences', label: 'Settings' },
 ];
 
-const navIcons = ['certificate', 'circle-plus', 'rocket', 'globe', 'server', 'calendar-days', 'history', 'wrench', 'bell', 'settings-2'];
+const navIcons = ['certificate', 'circle-plus', 'shield-check', 'rocket', 'globe', 'server', 'calendar-days', 'history', 'wrench', 'bell', 'settings-2'];
 const navGroups = { dashboard: 'Workspace', providers: 'Infrastructure', calendar: 'Management' };
 const icon = (name, size = 18) => `<svg class="icon" width="${size}" height="${size}" aria-hidden="true"><use href="#${name}"/></svg>`;
 
@@ -122,6 +123,8 @@ async function refresh(background = false) {
   const reqs = [api('bootstrap')];
   if (state.page === 'activity') reqs.push(api('activity?limit=500'));
   const [boot, act] = await Promise.all(reqs);
+  state.health = boot.health || {};
+  state.installed = boot.scheduler?.installed;
   state.profiles = boot.profiles || [];
   state.schedule = boot.schedule || state.schedule;
   state.zerosslConfigured = !!boot.zerosslConfigured;
@@ -133,7 +136,7 @@ async function refresh(background = false) {
   const attention = state.certificates.filter((c) => certStatus(c).text !== 'Healthy').length;
   window.certify.setTraySummary(`${state.certificates.length} certificates · ${attention} need attention`);
   // Keep live form values and the selection in the user's current control.
-  if (background && (!['dashboard', 'activity', 'calendar', 'deployments'].includes(state.page)
+  if (background && (!['dashboard', 'health', 'activity', 'calendar', 'deployments'].includes(state.page)
       || document.querySelector('.modal-backdrop:not(.hidden), dialog[open], input:focus, select:focus, textarea:focus'))) {
     renderNav();
     return;
@@ -292,6 +295,7 @@ function render() {
   const root = document.getElementById('content');
 
   if (state.page === 'dashboard') renderDashboard(root);
+  else if (state.page === 'health') renderHealth(root);
   else if (state.page === 'request') renderRequest(root);
   else if (state.page === 'deployments') renderDeployments(root);
   else if (state.page === 'providers') renderProviders(root);
@@ -308,12 +312,130 @@ function render() {
 }
 
 /* --------------------------------------------------------- Dashboard */
+function setup() {
+  const steps = [
+    ['Add a certificate', 'Import a PFX or PEM file, or request a new certificate.', 'request', 'Request', true],
+    ['Connect a server', 'Save a server profile, then use Deployments to test your connection before sending a key.', 'servers', 'Add server'],
+    ['Stay informed', 'Choose how to receive renewal and website alerts.', 'alerts', 'Set up alerts']
+  ];
+  (async () => {
+    for (const [title, hint, page, label, allowImport] of steps.slice(Number(localStorage.setupStep || 0) % steps.length)) {
+      const result = await ask(title, '<p>' + hint + '</p><div class="field"><label>Next step</label><select name="next"><option value="open">' + label + '</option>' +
+        (allowImport ? '<option value="import">Import file</option>' : '') + '<option value="skip">Skip this step</option></select></div>', 'Continue');
+      if (!result) return;
+      if (result.next !== 'skip') {
+        localStorage.setupStep = String(steps.findIndex(s => s[0] === title) + 1);
+        if (result.next === 'import') startImport(); else navigate(page);
+        state.notice = 'Return to the setup guide in Action center to continue.';
+        renderFeedback();
+        return;
+      }
+    }
+    localStorage.setupStep = '0';
+    navigate('health');
+  })().catch(showError);
+}
+
+async function previousVersions(c) {
+  const { versions } = await api('manage/' + c.id + '/versions', {});
+  if (!versions.length) return ask('No earlier versions', '<p>No different, unexpired backup with a matching key was found.</p>', 'OK');
+  const data = await ask('Restore ' + c.domains[0] + '?',
+    '<p>The current files will be backed up. Review DNS names before deploying.</p><div class="field"><label>Backup</label><select name="version">' +
+    versions.map((v,i) => '<option value="' + i + '">' + esc(v.saved + ' · expires ' + v.expires.slice(0,10) + ' · ' + v.fingerprint.slice(0,11)) + '</option>').join('') +
+    '</select></div>', 'Restore locally');
+  if (!data) return;
+  const v = versions[data.version];
+  await perform('Restoring files…', async () => {
+    await api('manage/' + c.id + '/rollback', { id:v.id, fingerprint:v.fingerprint, before:c.fingerprint });
+    state.notice = 'Previous version restored.';
+  });
+  if (!state.error && c.env !== 'staging' && c.destinations?.length) await deploy(c,c.destinations);
+}
+
+async function transfer(action) {
+  const backup = action === 'backup';
+  const file = backup ? await window.certify.saveFile('Certify-' + Date.now() + '.certify') : await window.certify.chooseFile(false);
+  if (!file) return;
+  const data = await ask(backup ? 'Encrypt certificates and keys' : 'Restore imported copies',
+    '<p>' + (backup ? 'Keep the password safe. It cannot be recovered.' : 'Only restore trusted files. Existing certificates stay in place. Reconnect logins before deployment.') +
+    '</p><div class="field"><label>Archive password</label><input type="password" name="password" required minlength="12" placeholder="At least 12 characters"></div>' +
+    (backup ? '<div class="field"><label>Confirm password</label><input type="password" required name="confirm"></div>' : ''), backup ? 'Encrypt' : 'Restore');
+  if (!data) return;
+  if (backup && data.password !== data.confirm) throw new Error('Passwords do not match.');
+  await perform('Processing archive…', async () => {
+    state.notice = (await api('archive', { action, file, password:data.password })).message;
+  });
+}
+
+function renderHealth(root) {
+  const { sites = [], heartbeat = {}, portable, needed } = state.health || {};
+  const date = t => t ? new Date(t).toLocaleString() : 'No run recorded';
+  const certs = state.certificates;
+  const problems = certs.filter(c => certStatus(c).text !== 'Healthy');
+  const retries = r => r?.at ? ' · Retry in ' + Math.max(0,Math.ceil((Date.parse(r.at)-Date.now())/60000)) + ' min' : '';
+  root.innerHTML = `
+    <section class="card"><h2>Background checks</h2>
+      <p>${esc(portable ? 'Portable mode · Open the installed app to enable background checks.' : state.schedulerError || (state.installed ? 'Scheduled · Daily at ' + state.schedule.time + ' local time' : needed ? 'Waiting for scheduler · Refresh to check' : 'No scheduled tasks'))}</p>
+      ${state.health?.stale ? '<p class="status-orange">No check in the past hour. If this PC has been awake, save the schedule again in Settings.</p>' : ''}
+      <div class="grid-2"><div>Last run<p class="row-sub">${date(heartbeat.at)}</p></div><div>Last successful check<p class="row-sub">${date(heartbeat.success)}</p></div></div>
+      <button class="btn" id="setup">Setup guide</button>
+    </section>
+    <section class="card"><h2>Needs attention · ${problems.length}</h2>
+    ${problems.map((c,i) => `<div class="care-row"><strong>${esc(c.domains[0])}</strong> · ${esc(certStatus(c).text)}
+      <p>${esc(c.guidance)}</p><p class="row-sub">${esc([c.lastError,c.monitorError,c.exportError && c.exportError + retries(c.exportRetry),...(c.destinations||[]).filter(d=>d.error).map(d=>d.host+' · '+d.error+retries(d.retry))].filter(Boolean).join(' · ') || c.deploymentError)}</p>
+      <div class="flex-row"><button class="btn" data-review="${i}">Review certificate</button>
+      ${c.destinations?.some(d=>d.error || destHealth(c,d)==='Out of date') ? '<button class="btn" data-retry="'+i+'">Review deployment…</button>' : ''}</div></div>`).join('') || '<p>No certificate issues.</p>'}</section>
+    <section class="card"><h2>Website monitoring</h2>
+    <p class="row-sub">Daily HTTPS checks with alerts for TLS errors and expiry within 14 days. No certificate file needed.</p>
+    <form class="flex-row" id="watch"><input required placeholder="www.example.com:443" aria-label="Website" id="website"><button class="btn btn-primary">Add and check</button></form>
+    ${sites.map((s,i)=>`<div class="care-row"><strong>${esc(s.host)}</strong><p class="row-sub">${esc(s.error || (s.expires ? 'Valid until '+date(s.expires) : 'Pending'))} · ${date(s.checked)}</p><button class="btn" data-check="${i}">Check now</button> <button class="btn" data-remove="${i}">Stop monitoring</button></div>`).join('')}</section>
+    <section class="card"><h2>Expiry timeline · next 90 days</h2>
+    ${certs.filter(c=>!c.revoked && c.notAfter).map(c=>`<div class="care-row">${esc(c.domains[0])} · ${certDays(c)} days left
+      <progress max="90" value="${Math.max(0, certDays(c))}"></progress>
+      <div class="row-sub">${c.autoRenew && c.notBefore ? 'Renewal due '+date(c.renewAt) : 'Manual renewal'} · Expires ${date(c.notAfter)}</div></div>`).join('')}</section>`;
+  root.querySelector('#setup').onclick = setup;
+  const watch = (host,remove=false) => perform('Updating website…',()=>api('websites',{host,remove}));
+  root.querySelector('#watch').onsubmit = e => { e.preventDefault(); watch(root.querySelector('#website').value); };
+  root.querySelectorAll('[data-check]').forEach(b=>b.onclick=()=>watch(sites[b.dataset.check].host));
+  root.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>watch(sites[b.dataset.remove].host,true));
+  root.querySelectorAll('[data-review]').forEach(b=>b.onclick=()=>{state.selectedCertId=problems[b.dataset.review].id; state.certTab='details'; renderCertModal();});
+  root.querySelectorAll('[data-retry]').forEach(b=>b.onclick=()=>{
+    const c=problems[b.dataset.retry];
+    deploy(c,c.destinations.filter(d=>d.error || destHealth(c,d)==='Out of date'));
+  });
+}
+
+function dropTargets(root) {
+  const wrap = document.createElement('section');
+  wrap.className = 'card';
+  wrap.innerHTML = '<h2>Drop a certificate on a saved destination</h2><div class="flex-row"></div>';
+  for (const c of state.certificates) {
+    if (c.revoked || c.env === 'staging') continue;
+    for (const d of c.destinations || []) {
+      const button = document.createElement('button');
+      button.className = 'btn';
+      button.textContent = c.domains[0] + ' → ' + [d.host,d.target].filter(Boolean).join(' · ');
+      button.onclick = () => deploy(c,[d]);
+      button.ondragover = e => { e.preventDefault(); button.focus(); };
+      button.ondrop = e => {
+        e.preventDefault();
+        if (e.dataTransfer.getData('application/x-certify') === c.id) deploy(c,[d]);
+        else showError(new Error('Choose a destination linked to this certificate.'));
+      };
+      wrap.lastElementChild.append(button);
+    }
+  }
+  if (wrap.lastElementChild.childElementCount) root.append(wrap);
+}
+
 function renderDashboard(root) {
   const top = document.getElementById('topbar-actions');
   top.innerHTML = `
-    <button class="btn btn-ghost" id="btn-csv" ${state.certificates.length ? '' : 'hidden'}>${icon('download',16)}Export CSV</button>
+    <button class="btn" id="quick">${state.certificates.length ? 'Action center' : 'Setup guide'}</button>
+    <button class="btn btn-ghost" id="btn-csv"  ${state.certificates.length ? '' : 'hidden'}>${icon('download',16)}Export CSV</button>
     <button class="btn" id="btn-import">${icon('cloud-upload')}Import</button>
     <button class="btn btn-primary" id="btn-new-cert">${icon('plus')}New certificate</button>`;
+  document.getElementById('quick').onclick = state.certificates.length ? () => navigate('health') : setup;
   document.getElementById('btn-new-cert').onclick = () => navigate('request');
   document.getElementById('btn-import').onclick = startImport;
   document.getElementById('btn-csv').onclick = async () => {
@@ -384,7 +506,7 @@ function renderDashboard(root) {
         const days = certDays(c);
         const domain = c.domains?.[0] || 'Unknown';
         const details = c.env === 'imported' ? 'Imported' : [c.env === 'staging' ? 'Staging' : c.ca === 'zerossl' ? 'ZeroSSL' : 'Let’s Encrypt', c.provider || 'Manual'].join(' · ');
-        return `<button class="inventory-row" data-cert="${esc(c.id)}">
+        return `<button class="inventory-row" draggable="true" data-cert="${esc(c.id)}">
           <span class="domain-cell"><span class="domain-icon">${icon('shield-check',20)}</span>
           <span><strong title="${esc(domain)}">${esc(domain)}</strong><small>${esc(details)}</small></span></span>
           <span class="pill ${status.cls}">${esc(status.text)}</span>
@@ -402,6 +524,11 @@ function renderDashboard(root) {
     };
   });
   updateRows();
+  results.ondragstart = e => {
+    const row = e.target.closest('[data-cert]');
+    if (row) e.dataTransfer.setData('application/x-certify',row.dataset.cert);
+  };
+  dropTargets(root);
   search.oninput = () => { state.query = search.value; updateRows(); };
   results.onclick = e => {
     if (e.target.closest('#clear-filter')) {
@@ -438,7 +565,8 @@ function renderCertModal() {
       </div>
       <div class="field"><label>Folder</label><div class="row-sub">${esc(cert.outDir || '')}</div></div>
       <div class="flex-row" style="margin-top:14px">
-        <button class="btn" id="m-open">Show in Explorer</button>
+        ${cert.revoked ? '' : '<button class="btn" id="versions">Previous versions…</button>'}
+        <button class="btn" id="m-open" >Show in Explorer</button>
         ${cert.env !== 'imported' && cert.providerId && !cert.revoked ? `<button class="btn btn-primary" id="m-renew">Renew now</button><button class="btn" id="m-dry">Staging test</button>` : ''}
         ${cert.env === 'imported' ? `<button class="btn btn-primary" id="m-replace">Replace PFX…</button>` : ''}
         <button class="btn" id="m-export-pfx">Export PFX…</button>
@@ -519,6 +647,8 @@ function renderCertModal() {
   backdrop.onclick = (e) => { if (e.target === backdrop) { state.selectedCertId = null; backdrop.classList.add('hidden'); } };
   modal.querySelectorAll('[data-mtab]').forEach((b) => { b.onclick = () => { state.certTab = b.dataset.mtab; renderCertModal(); }; });
 
+  const versions = document.getElementById('versions');
+  if (versions) versions.onclick = () => previousVersions(cert).catch(showError);
   const openBtn = document.getElementById('m-open');
   if (openBtn) openBtn.onclick = () => window.certify.showFile(cert.outDir);
 
@@ -797,6 +927,7 @@ function renderDeployments(root) {
                     <div class="flex-row">
                       ${d.endpoint ? `<button class="btn btn-sm" data-vone="${esc(c.id)}|${esc(d.id)}">Verify</button>` : ''}
                       <button class="btn btn-sm btn-primary" data-done="${esc(c.id)}|${esc(d.id)}">${d.error ? 'Retry' : 'Deploy'}</button>
+                      <button class="btn btn-sm" data-edit-dest="${esc(c.id)}|${esc(d.id)}">Edit</button>
                       <button class="btn btn-sm btn-danger" data-rdest="${esc(c.id)}|${esc(d.id)}">Remove</button>
                     </div>
                   </div>
@@ -822,6 +953,11 @@ function renderDeployments(root) {
   root.querySelectorAll('[data-verify]').forEach((b) => {
     const c = eligible.find((x) => x.id === b.dataset.verify);
     b.onclick = () => perform('Verifying live certificates…', async () => { await api(`manage/${c.id}/batch`, { ids: c.destinations.filter((d) => d.endpoint).map((d) => d.id), verify: true }); state.notice = 'All endpoints verified.'; }, true);
+  });
+  root.querySelectorAll('[data-edit-dest]').forEach(b => {
+    const [cid,did] = b.dataset.editDest.split('|');
+    const cert = eligible.find(c => c.id === cid);
+    b.onclick = () => openDestinationModal(cid,cert.destinations.find(d => d.id === did));
   });
   root.querySelectorAll('[data-done]').forEach((b) => {
     const [cid, did] = b.dataset.done.split('|');
@@ -872,20 +1008,20 @@ function renderByServerHtml(eligible) {
   `).join('');
 }
 
-function openDestinationModal(certId) {
+function openDestinationModal(certId, initial = {}) {
   const backdrop = document.getElementById('modal-backdrop');
   const modal = document.getElementById('modal');
   backdrop.classList.remove('hidden');
 
-  let kind = 'winrm-iis';
-  let profileId = '';
+  let kind = initial.kind || 'winrm-iis';
+  let profileId = initial.profileId || '';
 
   function draw() {
     const prof = state.profiles.find((p) => p.id === profileId);
     const service = prof ? prof.kind : kind;
     modal.innerHTML = `
       <div class="flex-row" style="margin-bottom:12px">
-        <h2 style="margin:0">Add deployment destination</h2>
+        <h2 style="margin:0">${initial.id ? 'Edit' : 'Add'} deployment destination</h2>
         <div class="spacer"></div>
         <button class="btn btn-sm" id="dm-close">Cancel</button>
       </div>
@@ -919,7 +1055,8 @@ function openDestinationModal(certId) {
       <div class="field"><label>Verify TLS at (optional)</label><input type="text" id="dm-endpoint" placeholder="www.example.com:443" /></div>
       <div class="flex-row" style="margin-top:12px">
         <button class="btn btn-primary" id="dm-save">Save destination</button>
-        <button class="btn" id="dm-test">Test connection</button>
+        ${isWinRM(service) ? '<button class="btn" id="discover">Discover targets</button><div id="targets"></div>' : ''}
+        <button class="btn" id="dm-test" >Test connection</button>
       </div>
     `;
 
@@ -931,7 +1068,14 @@ function openDestinationModal(certId) {
     const pick = document.getElementById('dm-pick');
     if (pick) pick.onclick = async () => { const f = await window.certify.chooseFile(false); if (f) document.getElementById('dm-target').value = f; };
 
+    if (initial.id && initial.kind === service) {
+      if (!prof && service !== 'script') modal.querySelector('#dm-host').value = initial.host;
+      modal.querySelector('#dm-target').value = initial.target;
+      modal.querySelector('#dm-endpoint').value = initial.endpoint || '';
+    }
     const collect = () => ({
+      destinationId: initial.id || '',
+      retryScript: initial.retryScript === true && initial.target === modal.querySelector('#dm-target').value.trim(),
       kind: service,
       profileId,
       host: prof ? prof.host : (document.getElementById('dm-host')?.value.trim() || ''),
@@ -946,6 +1090,23 @@ function openDestinationModal(certId) {
       backdrop.classList.add('hidden');
       state.notice = 'Destination saved.';
     });
+    const discover = modal.querySelector('#discover');
+    if (discover) discover.onclick = async () => {
+      const list = modal.querySelector('#targets');
+      discover.disabled = true;
+      list.textContent = 'Reading Windows configuration…';
+      try {
+        const {targets} = await api('manage/'+certId+'/discover', collect());
+        list.textContent = targets.length ? 'Select a unique target' : 'No targets found.';
+        for (const t of targets) {
+          const b = document.createElement('button');
+          b.className='btn'; b.disabled=!t.available;
+          b.textContent=t.label+(t.available?'':' (ambiguous or unnamed)');
+          b.onclick=()=>{modal.querySelector('#dm-target').value=t.target;};
+          list.append(b);
+        }
+      } catch (error) {list.textContent=error.message;} finally {discover.disabled=false;}
+    };
     document.getElementById('dm-test').onclick = () => perform('Testing connection…', async () => {
       const res = await api(`manage/${certId}/preflight`, collect());
       state.notice = res.message || 'Connection verified.';
@@ -1276,6 +1437,10 @@ function renderAlerts(root) {
 /* -------------------------------------------------------- Settings */
 function renderSettings(root) {
   root.innerHTML = `
+    <div class="card"><h2>Appearance</h2><select aria-label="Appearance" id="theme"><option>System</option><option>Light</option><option>Dark</option></select></div>
+    <div class="card"><h2>Encrypted certificate archive</h2>
+    <p class="row-sub">Move active production and imported certificates, private keys, email, reminders and destination targets between computers. Excludes logins, scripts and monitoring. Restores as new manual imports.</p>
+    <div class="flex-row"><button class="btn" id="encrypt">Create archive…</button><button class="btn" id="decrypt">Restore archive…</button></div></div>
     <div class="card">
       <h2>Daily check schedule & reminders</h2>
       <div class="grid-2">
@@ -1305,6 +1470,11 @@ function renderSettings(root) {
       </div>
     </div>
   `;
+  const theme = root.querySelector('#theme');
+  theme.value=localStorage.theme || 'System';
+  theme.onchange=()=>{localStorage.theme=theme.value; applyTheme();};
+  root.querySelector('#encrypt').onclick=()=>transfer('backup').catch(showError);
+  root.querySelector('#decrypt').onclick=()=>transfer('restore').catch(showError);
   document.getElementById('set-save').onclick = () => perform('Updating schedule…', async () => {
     await api('settings', {
       action: 'schedule',
@@ -1340,7 +1510,13 @@ function renderSettings(root) {
 }
 
 /* ------------------------------------------------------------ Boot */
+function applyTheme() {
+  document.documentElement.classList.toggle('dark',localStorage.theme==='Dark' ||
+    (localStorage.theme!=='Light' && matchMedia('(prefers-color-scheme: dark)').matches));
+}
 async function init() {
+  applyTheme();
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   document.getElementById('logo').innerHTML = icon('shield-check', 24);
   document.getElementById('btn-refresh').innerHTML = icon('refresh-cw', 16) + 'Refresh';
   document.getElementById('btn-updates').innerHTML = icon('download', 16) + 'Check for updates';

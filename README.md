@@ -26,7 +26,28 @@ The app checks for updates via [Sparkle](https://sparkle-project.org)
 (or on demand from the app menu) and can install them in place. Homebrew
 installs can also update with `brew upgrade --cask certify`.
 
-## Using Certify 3.0
+## Certify 3.4 on macOS and Windows
+
+Open **Action center** for the setup guide, background checks, issues, retry times,
+website monitoring and the expiry timeline. The Windows installer supports scheduled
+checks. Portable mode leaves existing scheduled tasks alone. Open the installed
+app after upgrading to register the task using its permanent path.
+
+In Deployments, use **Discover targets** for a WinRM server. IIS bindings need a
+unique hostname. Deployment checks certificate dates, key, chain order, IIS host
+and optional TLS address. It cannot infer the expected name of a file-only target.
+Drop a certificate onto a linked destination on the dashboard to review delivery.
+**Previous versions** restores local files before offering a separate deployment.
+
+Settings offers a password-encrypted archive for migration. It includes current
+production and imported certificates, available private keys, email, reminders
+and non-script targets. Staging and revoked entries, credentials, scripts, monitors,
+history and older versions are excluded. Choose a new filename and keep the
+password safe. Restore adds manual imports in a new directory. Review targets
+and reconnect logins before deploying. The original installation-specific
+settings backup remains separate.
+
+## Using Certify
 
 Certify uses a native SwiftUI interface. Closing the window keeps
 the menu bar monitor running. Quit with ⌘Q. The login agent can still run

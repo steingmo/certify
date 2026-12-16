@@ -157,6 +157,7 @@ struct PreferencesView: View {
     }
     var body: some View {
         Form {
+            ArchiveSettings()
             Section("Renewal and monitoring") {
                 DatePicker("Daily check, local time", selection: $time, displayedComponents: .hourAndMinute)
                 FormInput("Default reminders", text: $reminders, hint: "30, 14, 7, 1")

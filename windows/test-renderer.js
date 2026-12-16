@@ -75,6 +75,22 @@ test('Windows inventory, import, requests and navigation', async t => {
   assert.equal(await page.inputValue('#req-email'), 'me@example.com');
   await page.selectOption('#req-ca', 'zerossl');
   assert(await page.isDisabled('#req-submit'));
+  await click('[data-page="health"]');
+  assert.equal(await page.locator('.care-row progress').count(), 4);
+  await click('#setup');
+  await page.keyboard.press('Escape');
+  await click('[data-page="preferences"]');
+  await page.selectOption('#theme','Dark');
+  assert(await page.locator('html.dark').count());
+  await page.selectOption('#theme','System');
+  await click('[data-page="deployments"]');
+  await click('[data-edit-dest]');
+  assert.equal(await page.inputValue('#dm-host'), 'test.example.org');
+  await click('#dm-close');
+  await click('[data-page="dashboard"]');
+  await page.dragAndDrop('[data-cert="0"]', '.card .flex-row button');
+  await page.waitForSelector('#question[open]');
+  await page.keyboard.press('Escape');
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.setViewportSize({ width: 920, height: 600 });
   for (const id of await page.locator('[data-page]').evaluateAll(items => items.map(b => b.dataset.page))) {

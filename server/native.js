@@ -17,10 +17,13 @@ const files = require('./files');
 const delivery = require('./delivery');
 
 module.exports = function native(app, auto, startJob, serializeCertificates) {
+  const ops = require('./operations');
+  ops.register(app, auto);
   const providerTypes = Object.entries(auto.dnsProviders).map(([type, p]) => ({ type, label: p.label, hint: p.hint, fields: p.fields }));
   app.get('/api/bootstrap', (req, res) => {
     const providers = auto.listProviders();
     res.json({
+      health: ops.health(auto),
       profiles: state.profiles(),
       schedule: state.settings(),
       zerosslConfigured: !!auto.keychainGet('ca-zerossl'),
@@ -124,6 +127,9 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
     return auto.locked(cert, async current => {
       cert = current;
       switch (action) {
+        case 'discover': return res.json({ targets: await delivery.discover(cert, input, auto) });
+        case 'versions': return res.json({ versions: ops.versions(auto, cert) });
+        case 'rollback': ops.rollback(auto, cert, input); break;
         case 'replacement': return res.json(files.replaceImported(auto, cert, input));
         case 'preflight': {
           const message = await delivery.preflight(cert, input, auto);

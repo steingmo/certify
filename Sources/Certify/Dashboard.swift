@@ -61,7 +61,7 @@ struct WorkspaceSidebar: View {
             }.padding(.horizontal, 9).padding(.vertical, 8)
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    group("Workspace", [.dashboard, .request, .deployments])
+                    group("Workspace", [.dashboard, .request, .health, .deployments])
                     group("Infrastructure", [.providers, .servers])
                     group("Management", [.calendar, .activity, .tools, .alerts, .preferences])
                 }.padding(.vertical, 3)
@@ -142,6 +142,7 @@ private struct Panel: ViewModifier {
 }
 
 struct Dashboard: View {
+    @State private var guide = false
     @EnvironmentObject private var library: Library
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
@@ -219,6 +220,7 @@ struct Dashboard: View {
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { cert in
                             InventoryRow(cert: cert) { library.notice = ""; library.selection = cert }
+                                .draggable(cert.id)
                             Divider()
                         }
                     }
@@ -276,13 +278,31 @@ struct Dashboard: View {
             } else {
                 metrics
                 inventory
+                if library.certificates.contains(where: { $0.canDeploy && !$0.destinations.isEmpty }) {
+                    VStack(alignment: .leading) {
+                        Text("Drop a certificate on its destination or click to deploy").font(.caption).foregroundStyle(.secondary)
+                        ScrollView(.horizontal) {
+                            HStack {
+                                ForEach(library.certificates.filter(\.canDeploy)) { c in
+                                    ForEach(c.destinations.indices, id: \.self) { i in
+                                        let d = c.destinations[i]
+                                        DeliveryButton(cert: c, rows: [d], title: c.name + " → " + d.string("host") + " · " + d.string("target"))
+                                    }
+                                }
+                            }.padding(3)
+                        }.fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
         .padding(22).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(scheme == .dark ? Color.certifyNavy.opacity(0.55) : Color(red: 0.958, green: 0.97, blue: 0.982))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                if !library.certificates.isEmpty {
+                if library.certificates.isEmpty {
+                    Button("Setup guide") { guide = true }
+                } else {
+                    Button("Action center") { library.page = .health }
                     Button { library.exportInventory() } label: { Label("Export CSV", systemImage: "square.and.arrow.up") }
                         .help("Export certificate inventory as CSV")
                 }
@@ -292,6 +312,7 @@ struct Dashboard: View {
                     .buttonStyle(.borderedProminent).disabled(library.busy)
             }
         }
+        .sheet(isPresented: $guide) { SetupGuide() }
         .onAppear { focusIfRequested() }
         .onChange(of: library.focusSearch) { _ in focusIfRequested() }
     }

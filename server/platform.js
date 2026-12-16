@@ -169,7 +169,7 @@ function winTaskCommand(dataDir, serverScript) {
   const body = [
     '@echo off',
     'set ELECTRON_RUN_AS_NODE=1',
-    `set CERTIFY_DATA_DIR=${dataDir}`,
+    `set "CERTIFY_DATA_DIR=${dataDir}"`,
     `"${process.execPath}" "${serverScript}" --renew >> "${log}" 2>&1`,
     '',
   ].join('\r\n');
@@ -178,6 +178,8 @@ function winTaskCommand(dataDir, serverScript) {
 }
 
 function syncWindowsScheduler(dataDir, serverScript, wanted) {
+  if (process.env.PORTABLE_EXECUTABLE_FILE) return { installed: false,
+    error: wanted ? 'Portable mode cannot register background checks. Run the installed app to enable scheduling.' : null };
   try {
     if (!wanted) {
       try { execFileSync('schtasks.exe', ['/Delete', '/TN', WIN_TASK_NAME, '/F'], { stdio: 'ignore' }); } catch {}

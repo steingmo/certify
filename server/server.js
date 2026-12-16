@@ -19,7 +19,7 @@
 if (require.main === module && process.argv.includes('--renew')) {
   const auto = require('./automation');
   const log = (line) => console.log(`${new Date().toISOString()} ${line}`);
-  auto.renewDue(log, true).then((results) => {
+  require('./operations').background(auto, log).then((results) => {
     log('Renewals attempted: ' + results.length);
     process.exit(results.some(r => !r.ok) ? 1 : 0);
   });
@@ -334,6 +334,16 @@ function serializeCertificates(providers = auto.listProviders()) {
       ...c,
       destinations: auto.destinations(c),
       outDir: auto.directory(c),
+      renewAt: info && new Date(+info.notBefore + (+info.notAfter - +info.notBefore) * 2 / 3),
+      guidance: c.revoked ? 'Remove the revoked entry after replacing it.' :
+        !info ? 'Check the certificate folder or restore a backup.' :
+        c.exportError ? 'Export the PFX again with a new password.' :
+        c.deploymentError ? 'Check the destination login and verify its live TLS certificate.' :
+        c.monitorError ? 'Check the TLS address and the certificate served there.' :
+        c.lastError ? 'Check the DNS provider and try a staging test.' :
+        auto.destinations(c).some(d => d.lastRun && d.fingerprint !== info.fingerprint) ? 'Review servers still using an older certificate.' :
+        c.env === 'imported' ? 'Use Replace to import a renewed certificate.' :
+        c.autoRenew ? 'Check the automatic renewal date below.' : 'Renew or request a new certificate before expiry.',
       due: auto.isDue(info),
       provider: byId.get(c.providerId) || (c.providerId ? 'Missing provider' : 'Manual'),
       ...info,

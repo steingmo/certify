@@ -186,6 +186,7 @@ private struct DestinationEditor: View {
     @State private var secret = ""
     @State private var profileID = ""
     @State private var endpoint = ""
+    @State private var targets: [JSON] = []
     @State private var retryScript = false
     private var profile: JSON? { library.profiles.first { $0.string("id") == profileID } }
 
@@ -266,6 +267,19 @@ private struct DestinationEditor: View {
             }
             if profile == nil { FormInput("Windows username", text: $user, hint: canKeepLogin ? "Leave blank to keep login" : "Administrator or DOMAIN\\admin") }
             if profile == nil { FormInput("Windows password", text: $secret, hint: canKeepLogin ? "Leave blank to keep login" : "Enter password", secure: true) }
+            Button("Discover targets") {
+                library.perform("Reading Windows configuration…") {
+                    targets = try await library.api("manage/" + cert.id + "/discover", input).rows("targets")
+                    if targets.isEmpty { library.notice = "No targets found." }
+                }
+            }.disabled(address.isEmpty)
+            .onChange(of: address + service + profileID) { _ in targets = [] }
+            ForEach(targets.indices, id: \.self) { index in
+                let row = targets[index]
+                Button(row.string("label") + (row.flag("available") ? "" : " (ambiguous or unnamed)")) {
+                    target = row.string("target")
+                }.disabled(!row.flag("available"))
+            }
             Text("Connects over WinRM HTTPS (default port 5986) using NTLM or Basic authentication.").foregroundStyle(.secondary)
         } else {
             if profile == nil { FormInput("SSH login", text: $host, hint: "user@server.example.com") }

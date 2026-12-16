@@ -74,6 +74,7 @@ struct CertificateView: View {
                 }
                 Button("Show files in Finder") { showFile(cert.directory) }
             }
+            if !cert.data.flag("revoked") { VersionHistory(cert: cert) }
             Section("Windows PFX") {
                 FormInput("Password", text: $password, hint: "Enter password", secure: true)
                 if managed { Toggle("Remember in Keychain for renewals", isOn: $remember) }

@@ -68,6 +68,10 @@ async function acmeClientOptions(env, ca = 'letsencrypt') {
 
 function friendlyError(err) {
   const msg = err && err.message ? err.message : String(err);
+  if (err?.code === 'ENOTFOUND') return 'Cannot find the server. Check the hostname and DNS settings.';
+  if (err?.code === 'ECONNREFUSED') return 'Connection refused. Check the service and port on the server.';
+  if (err?.code === 'CERT_HAS_EXPIRED') return 'The server certificate has expired. Deploy a renewed certificate.';
+  if (err?.code === 'ETIMEDOUT') return 'Connection timed out. Check your network and server availability.';
   if (/urn:ietf:params:acme:error/.test(msg)) {
     // Trim ACME problem-document noise down to the detail text
     const m = msg.match(/detail":\s*"([^"]+)/) || msg.match(/: (.+)$/);
@@ -627,7 +631,7 @@ function notify(message) {
 let schedulerStatus = { installed: false, error: null };
 
 function schedulerWanted() {
-  return listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
+  return require('./operations').sites().length > 0 || listCertificates().some(c => !c.revoked && (c.autoRenew || c.monitor || c.warnDays || c.reminders?.length || c.exportRetry?.at || destinations(c).some(d => d.endpoint || d.retry?.at)));
 }
 
 function syncScheduler() {
@@ -653,7 +657,7 @@ async function syncSchedulerAsync() {
 }
 
 module.exports = {
-  DATA_DIR, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
+  DATA_DIR, schedulerWanted, attemptExport, locked, rollout, directory, updateCertificate, record, keychainGet, keychainSet, keychainDelete, isDue, serial, findZone,
   dnsProviders,
   normalizeCa,
   caLabel,
