@@ -148,6 +148,41 @@ struct Dashboard: View {
     @State private var query = ""
     @State private var filter: InventoryFilter = .all
     @FocusState private var searchFocused: Bool
+    @AppStorage("compactInventory") private var compact = false
+    @State private var column = "Expires"
+    @State private var ascending = true
+
+    private func heading(_ key: String) -> some View {
+        Button {
+            if column == key { ascending.toggle() }
+            else { column = key; ascending = true }
+        } label: {
+            HStack(spacing: 4) {
+                Text(key)
+                if column == key {
+                    Image(systemName: ascending ? "chevron.up" : "chevron.down").font(.caption2)
+                }
+            }.foregroundStyle(column == key ? Color.certifyAccent : Color.secondary)
+        }.buttonStyle(.plain)
+            .accessibilityValue(column == key ? (ascending ? "Ascending" : "Descending") : "Not sorted")
+    }
+
+    private func sortedRows(_ term: String) -> [Certificate] {
+        let matches = library.certificates.filter { filter.includes($0) && $0.matches(term) }
+        if column == "Expires" {
+            return ascending ? matches : Array(matches.reversed())
+        }
+        let keyed = matches.map { cert -> (Certificate, String) in
+            switch column {
+            case "Status": return (cert, cert.status)
+            case "Renewal": return (cert, cert.renewalLabel)
+            default: return (cert, cert.name)
+            }
+        }
+        return keyed.sorted {
+            $0.1.localizedStandardCompare($1.1) == (ascending ? .orderedAscending : .orderedDescending)
+        }.map { $0.0 }
+    }
 
     private var metrics: some View {
         HStack(spacing: 12) {
@@ -155,7 +190,7 @@ struct Dashboard: View {
                 Button { filter = item } label: {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(String(library.certificates.filter(item.includes).count))
+                            Text(String(library.inventoryCounts[item, default: 0]))
                                 .font(.system(size: 27, weight: .semibold)).monospacedDigit()
                             Spacer()
                             Image(systemName: item.symbol).font(.system(size: 17, weight: .medium))
@@ -191,7 +226,7 @@ struct Dashboard: View {
 
     private var inventory: some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = library.certificates.filter { filter.includes($0) && $0.matches(term) }
+        let rows = sortedRows(term)
         return VStack(spacing: 0) {
             HStack {
                 Text("Inventory").font(.title3.bold())
@@ -199,13 +234,16 @@ struct Dashboard: View {
                     .padding(.horizontal, 7).padding(.vertical, 3).background(.secondary.opacity(0.1), in: Capsule())
                 Spacer()
                 search
+                Toggle(isOn: $compact) {
+                    Label("Compact rows", systemImage: "list.bullet").labelStyle(.iconOnly)
+                }.toggleStyle(.button).help("Compact rows")
             }.padding(.horizontal, 18).padding(.vertical, 14)
             Divider()
             HStack(spacing: 10) {
-                Text("Domain").frame(maxWidth: .infinity, alignment: .leading)
-                Text("Status").frame(width: 112, alignment: .leading)
-                Text("Expires").frame(width: 115, alignment: .leading)
-                Text("Renewal").frame(width: 76, alignment: .leading)
+                heading("Domain").frame(maxWidth: .infinity, alignment: .leading)
+                heading("Status").frame(width: 112, alignment: .leading)
+                heading("Expires").frame(width: 115, alignment: .leading)
+                heading("Renewal").frame(width: 76, alignment: .leading)
                 Color.clear.frame(width: 12, height: 1)
             }.font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 18).padding(.vertical, 10).background(.primary.opacity(0.035))
@@ -219,7 +257,11 @@ struct Dashboard: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { cert in
-                            InventoryRow(cert: cert) { library.notice = ""; library.selection = cert }
+                            InventoryRow(cert: cert, compact: compact) { tab in
+                                library.notice = ""
+                                library.initialTab = tab
+                                library.selection = cert
+                            }
                                 .draggable(cert.id)
                             Divider()
                         }
@@ -318,9 +360,16 @@ struct Dashboard: View {
     }
 }
 
+private extension Certificate {
+    var renewalLabel: String {
+        InventoryFilter.auto.includes(self) ? "Auto" : data.flag("revoked") ? "Off" : "Manual"
+    }
+}
+
 private struct InventoryRow: View {
     let cert: Certificate
-    let open: () -> Void
+    let compact: Bool
+    let open: (Int) -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
 
@@ -333,37 +382,50 @@ private struct InventoryRow: View {
     }
 
     var body: some View {
-        Button(action: open) {
+        Button(action: { open(0) }) {
             HStack(spacing: 10) {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.shield").font(.title3).foregroundStyle(.secondary)
                         .frame(width: 32, height: 32).background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
                     VStack(alignment: .leading, spacing: 4) {
                         Text(cert.name).font(.headline).truncationMode(.middle)
-                        Text(cert.tags.isEmpty ? cert.inventoryLabel : cert.inventoryLabel + " · " + cert.tags.joined(separator: ", "))
-                            .foregroundStyle(.secondary).font(.subheadline)
+                        if !compact {
+                            Text(cert.tags.isEmpty ? cert.inventoryLabel : cert.inventoryLabel + " · " + cert.tags.joined(separator: ", "))
+                                .foregroundStyle(.secondary).font(.subheadline)
+                        }
                     }.lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 Text(cert.status).font(.system(size: 12, weight: .semibold)).foregroundStyle(statusInk)
                     .padding(.horizontal, 9).padding(.vertical, 5).background(cert.color.opacity(0.12), in: Capsule())
                     .frame(width: 112, alignment: .leading)
                 VStack(alignment: .leading, spacing: 4) {
-                    if let expiry = cert.expiry {
+                    if compact { EmptyView() } else if let expiry = cert.expiry {
                         Text(expiry.formatted(date: .abbreviated, time: .omitted))
                     } else { Text("Unknown") }
                     Text(cert.days.map { $0 <= 0 ? "Expired" : $0 == 1 ? "1 day left" : "\($0) days left" } ?? "Check files")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).monospacedDigit()
+                        .foregroundStyle((cert.days ?? 31) <= 7 ? Color.red : (cert.days ?? 31) <= 30 ? Color.orange : Color.secondary)
                 }.frame(width: 115, alignment: .leading)
                 HStack(spacing: 5) {
                     if InventoryFilter.auto.includes(cert) {
                         Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.tint)
-                        Text("Auto")
-                    } else { Text(cert.data.flag("revoked") ? "Off" : "Manual") }
+                    }
+                    Text(cert.renewalLabel)
                 }.frame(width: 76, alignment: .leading)
                 Image(systemName: "chevron.right").foregroundStyle(.tertiary).frame(width: 12)
-            }.padding(.horizontal, 18).padding(.vertical, 14)
+            }.padding(.horizontal, 18).padding(.vertical, compact ? 4 : 14)
                 .background(Color.certifyAccent.opacity(hovering ? 0.08 : 0)).contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovering = $0 }.help(cert.domains.joined(separator: ", "))
-            .contextMenu { Button("Show in Finder") { showFile(cert.directory) } }
+            .contextMenu {
+                Button("Export PFX…") { open(0) }
+                if !cert.data.flag("revoked") { Button("Renewal settings…") { open(1) } }
+                if cert.canDeploy { Button("Deployment…") { open(2) } }
+                Divider()
+                Button("Copy domain") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(cert.name, forType: .string)
+                }
+                Button("Show in Finder") { showFile(cert.directory) }
+            }
     }
 }

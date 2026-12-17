@@ -114,14 +114,19 @@ struct Workspace: View {
         }
         .tint(Color.certifyAccent)
         .sheet(item: $library.selection) { cert in
-            CertificateView(initial: cert).environmentObject(library).tint(Color.certifyAccent).modifier(Errors(inSheet: true))
+            CertificateView(initial: cert, initialTab: library.initialTab).environmentObject(library).tint(Color.certifyAccent).modifier(Errors(inSheet: true))
         }
         .preferredColorScheme(appearance == "System" ? nil : appearance == "Dark" ? .dark : .light)
         .modifier(Errors())
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
+            guard !library.busy else { return }
+            Task { try? await library.refresh(force: false) }
+        }
         .task(id: library.page) {
             var first = true
             while !Task.isCancelled {
-                if !library.busy {
+                let due = Date().timeIntervalSince(library.lastRefreshed ?? .distantPast) >= 300
+                if !library.busy && (first || !NSApp.isHidden || due) {
                     do { try await library.refresh(force: !first) }
                     catch { if !Task.isCancelled { library.error = error.localizedDescription } }
                 }

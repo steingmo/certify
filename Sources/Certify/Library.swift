@@ -78,7 +78,15 @@ struct APIError: LocalizedError {
 final class Library: ObservableObject {
     @Published var page: Page? = .dashboard { didSet { notice = "" } }
     @Published var focusSearch = false
-    @Published var certificates: [Certificate] = []
+    @Published var certificates: [Certificate] = [] {
+        didSet {
+            inventoryCounts = Dictionary(uniqueKeysWithValues: InventoryFilter.allCases.map { filter in
+                (filter, certificates.lazy.filter(filter.includes).count)
+            })
+            failedCount = certificates.reduce(0) { $0 + $1.failures.count }
+        }
+    }
+    private(set) var inventoryCounts: [InventoryFilter: Int] = [:]
     @Published var providers: [JSON] = []
     @Published var types: [JSON] = []
     @Published var profiles: [JSON] = []
@@ -89,9 +97,10 @@ final class Library: ObservableObject {
     @Published var zerosslConfigured = false
     @Published var events: [JSON] = []
     @Published var activeTarget = ""
-    var failedCount: Int { certificates.reduce(0) { $0 + $1.failures.count } }
+    private(set) var failedCount = 0
     @Published var scheduler = ""
-    @Published var selection: Certificate?
+    var initialTab = 0
+    @Published var selection: Certificate? { didSet { if selection == nil { initialTab = 0 } } }
     @Published var busy = false
     @Published var progress = ""
     @Published var error: String?
@@ -104,7 +113,7 @@ final class Library: ObservableObject {
     }
     var server: ServerManager?
     @Published private(set) var lastRefreshed: Date?
-    var attention: Int { certificates.filter { $0.status != "Healthy" }.count }
+    var attention: Int { inventoryCounts[.attention, default: 0] }
 
     private func makeRequest(_ route: String, _ body: JSON? = nil, method: String? = nil) throws -> URLRequest {
         guard let server, let base = server.url, let url = URL(string: "api/" + route, relativeTo: base) else {
@@ -120,24 +129,29 @@ final class Library: ObservableObject {
         return request
     }
 
+    private func updateProgress(_ state: JSON, route: String) async {
+        let log = state["log"] as? [String] ?? []
+        let message = log.last ?? "Working…"
+        if progress != message { progress = message }
+        guard route.hasSuffix("/batch") else { return }
+        let target = log.last { $0.hasPrefix("Deploying to ") || $0.hasPrefix("Checking ") } ?? ""
+        if activeTarget != target { activeTarget = target }
+        // perform() always refreshes at completion, including on failure.
+        if state.string("status") == "running", Date().timeIntervalSince(lastRefreshed ?? .distantPast) >= 5 {
+            try? await refresh()
+        }
+    }
+
     private func streamJob(_ job: String, route: String) async throws -> JSON? {
         var request = try makeRequest("jobs/" + job + "/stream")
         request.timeoutInterval = 900
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        var lastBatchRefresh = Date.distantPast
         for try await line in bytes.lines {
             guard line.hasPrefix("data: ") else { continue }
             guard let raw = line.dropFirst(6).data(using: .utf8),
                   let state = try? JSONSerialization.jsonObject(with: raw) as? JSON else { continue }
-            progress = (state["log"] as? [String])?.last ?? "Working…"
-            if route.hasSuffix("/batch") {
-                activeTarget = (state["log"] as? [String] ?? []).last { $0.hasPrefix("Deploying to ") || $0.hasPrefix("Checking ") } ?? ""
-                if state.string("status") == "running" && Date().timeIntervalSince(lastBatchRefresh) >= 1.5 {
-                    lastBatchRefresh = Date()
-                    try? await refresh(force: true)
-                }
-            }
+            await updateProgress(state, route: route)
             if state.string("status") == "error" { throw APIError(message: state.string("error")) }
             if state.string("status") == "done" { return state["result"] as? JSON ?? [:] }
         }
@@ -160,11 +174,7 @@ final class Library: ObservableObject {
             while true {
                 try await Task.sleep(nanoseconds: 500_000_000)
                 let state = try await api("jobs/" + job)
-                progress = (state["log"] as? [String])?.last ?? "Working…"
-                if route.hasSuffix("/batch") {
-                    activeTarget = (state["log"] as? [String] ?? []).last { $0.hasPrefix("Deploying to ") || $0.hasPrefix("Checking ") } ?? ""
-                    if state.string("status") == "running" { try await refresh(force: true) }
-                }
+                await updateProgress(state, route: route)
                 if state.string("status") == "error" { throw APIError(message: state.string("error")) }
                 if state.string("status") == "done" { return state["result"] as? JSON ?? [:] }
             }
@@ -192,7 +202,7 @@ final class Library: ObservableObject {
         health = bootstrap["health"] as? JSON ?? [:]
         installed = sched.flag("installed")
         scheduler = sched.string("error")
-        certificates = bootstrap.rows("certificates").map(Certificate.init).sorted { ($0.days ?? -1) < ($1.days ?? -1) }
+        certificates = bootstrap.rows("certificates").map(Certificate.init).sorted { ($0.parsedExpiry ?? .distantPast) < ($1.parsedExpiry ?? .distantPast) }
         if let activity { events = activity.rows("events") }
         lastRefreshed = Date()
     }

@@ -12,7 +12,12 @@ struct CertificateView: View {
     @State private var monitor = ""
     @State private var reminders = ""
     @State private var profile = ""
-    @State private var tab = 0
+    @State private var tab: Int
+
+    init(initial: Certificate, initialTab: Int = 0) {
+        self.initial = initial
+        _tab = State(initialValue: initialTab)
+    }
     @State private var password = ""
     @State private var remember = false
     var cert: Certificate { library.certificates.first { $0.id == initial.id } ?? initial }
