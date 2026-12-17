@@ -176,7 +176,9 @@ history, automation, export and deployment. Press ⌘R to refresh.
 3. Production writes `cert.pem`, `chain.pem`, `fullchain.pem` and
    `privkey.pem` in `<folder>/<primary-domain>/`. Staging uses
    `<folder>/.staging/<primary-domain>/`. Older staging entries switch
-   paths on their next successful renewal. The wildcard prefix is omitted
+   paths on their next successful renewal. If another entry uses the new
+   folder or it already contains files, migration stops. Choose a separate
+   parent folder for a new staging request. The wildcard prefix is omitted
    from directory names. Use distinct parent folders for separate orders
    sharing a primary domain. A new request to the same destination resets
    automation settings. Use **Renew now** to keep them.
@@ -214,8 +216,11 @@ last 100 events. Prior files, including private keys and old PFX bundles,
 are retained in timestamped `.backups` subfolders. Protect the output folder
 and remove obsolete backups according to your retention needs.
 
-**Revoke** contacts Let's Encrypt using the saved account key and stops
-automation. Removing a row only stops tracking and removes its associated
+**Revoke** contacts the issuing authority using the saved account key and stops
+automation. Certify records the revoked certificate's SHA-256 fingerprint
+locally and blocks rollback and deployment of that certificate even after
+reissue or a settings restore. This record covers revocations known to this
+installation. Removing a row only stops tracking and removes its associated
 stored passwords. Certificate files remain on disk.
 
 ### Replacing an imported certificate
@@ -294,6 +299,7 @@ credentials and the activity log. Recheck credentials and bindings after restore
 ### Monitoring and notifications
 
 Set comma-separated reminder days per certificate. Leave the field blank to disable expiry alerts.
+Daily reminders continue while renewal is failing or awaiting AD CS approval.
 An optional TLS hostname and port, such as `www.example.com:443`, checks
 trust, hostname and the exact leaf fingerprint at each scheduled run.
 This intentionally reports a mismatch if a CDN serves a different leaf.

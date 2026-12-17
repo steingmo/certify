@@ -50,6 +50,16 @@ function read(file, fallback = []) {
 function write(file, data) {
   atomic(path.join(root, file), JSON.stringify(data, null, 2) + '\n');
 }
+
+// Revocation follows the leaf, even after reissue, removal or settings restore.
+// Keep this installation-local record outside the restorable configuration.
+const revokedFingerprints = () => new Set(read('revocations.json'));
+function rememberRevocation(fingerprint) {
+  transaction(() => {
+    const known = revokedFingerprints();
+    if (!known.has(fingerprint)) write('revocations.json', [...known, fingerprint]);
+  });
+}
 let auditCount = 0;
 const ACTIVITY_MAX_LINES = 2000;
 const ACTIVITY_TRIM_AT = 2500;
@@ -156,4 +166,5 @@ function restore(file, auto) {
   } finally { for (const release of releases) release(); }
   auto.syncScheduler();
 }
-module.exports = { acquire, exclusive, transaction, read, write, audit, activity, profiles, settings, profileAccount, profile, backup, restore };
+module.exports = { acquire, exclusive, transaction, read, write, revokedFingerprints, rememberRevocation,
+  audit, activity, profiles, settings, profileAccount, profile, backup, restore };

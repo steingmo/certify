@@ -80,13 +80,14 @@ function bundle(dir) {
 function versions(auto, cert) {
   const base = path.join(auto.directory(cert), '.backups');
   if (cert.revoked || !fs.existsSync(base)) return [];
+  const revoked = state.revokedFingerprints();
   return fs.readdirSync(base).sort().reverse().flatMap(id => {
     if (!/^[\dT.Za-f-]+$/.test(id)) return [];
     try {
       const dir = path.join(base, id);
       if (!fs.lstatSync(dir).isDirectory()) return [];
       const { leaf, key } = bundle(dir);
-      if (!key || !(leaf.subjectAltName || '').split(', ').includes('DNS:' + cert.domains[0]) || Date.parse(leaf.validTo) <= Date.now() ||
+      if (!key || revoked.has(leaf.fingerprint256) || !(leaf.subjectAltName || '').split(', ').includes('DNS:' + cert.domains[0]) || Date.parse(leaf.validTo) <= Date.now() ||
           Date.parse(leaf.validFrom) > Date.now() || leaf.fingerprint256 === auto.certificateInfo(cert)?.fingerprint) return [];
       return [{ id, saved: id.slice(0,16).replace('T',' ').replace(/-(\d\d)$/, ':$1') + ' UTC',
         expires: new Date(leaf.validTo).toISOString(), fingerprint: leaf.fingerprint256 }];

@@ -273,6 +273,7 @@ async function deploy(cert, auto, execute = run, verify) {
   const dir = auto.directory(cert);
   const read = file => fs.readFileSync(path.join(dir, file));
   const leaf = new crypto.X509Certificate(read('cert.pem'));
+  if (require('./state').revokedFingerprints().has(leaf.fingerprint256)) throw new Error('Cannot deploy a revoked certificate.');
   if (!fs.existsSync(path.join(dir, 'privkey.pem'))) throw new Error('Missing private key. Import the certificate with its matching key before deploying.');
   const key = read('privkey.pem');
   if (!leaf.checkPrivateKey(crypto.createPrivateKey(key)) || Date.parse(leaf.validTo) <= Date.now() ||

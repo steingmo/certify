@@ -212,8 +212,11 @@ module.exports = function native(app, auto, startJob, serializeCertificates) {
           const acme = getAcme();
           const client = new acme.Client(await auto.acmeClientOptions(cert.env, cert.ca || 'letsencrypt'));
           await client.createAccount({ onlyReturnExisting: true });
-          await client.revokeCertificate(read());
-          auto.record(id, 'Revoked', null, { revoked: true, autoRenew: false, monitor: '', warnDays: 0 });
+          const pem = read();
+          const fingerprint = new crypto.X509Certificate(pem).fingerprint256;
+          await client.revokeCertificate(pem);
+          state.rememberRevocation(fingerprint);
+          auto.record(id, 'Revoked', null, { revoked: true, revokedFingerprint: fingerprint, autoRenew: false, monitor: '', warnDays: 0 }, fingerprint);
           auto.syncScheduler();
           break;
         }

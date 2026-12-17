@@ -155,6 +155,39 @@ test('a legacy staging renewal migrates without touching production files', asyn
   assert.equal((await auto.renewCertificate(updated)).ok, true);
 });
 
+test('staging migration locks the destination and never overwrites another certificate', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  const folder = path.join(root, 'migration');
+  const legacy = auto.addCertificate({ folder, domains, env: 'staging', providerId: 'fake' });
+  const target = { ...legacy, folder: path.join(folder, '.staging'), isolated: true };
+  const dir = auto.directory(target);
+  const issue = t.mock.method(auto, 'issueWithProvider', async entry => {
+    assert.throws(() => state.acquire('certificate:' + dir), { code: 'BUSY' });
+    return auto.writeCertFiles(entry.folder, domains, key, pem);
+  });
+  const release = state.acquire('certificate:' + dir);
+  try {
+    const busy = await auto.renewCertificate(legacy);
+    assert.equal(busy.ok, false);
+    assert.match(busy.error, /Another operation/);
+  } finally { release(); }
+  const newer = auto.addCertificate({ folder: target.folder, domains, env: 'staging', isolated: true });
+  assert.equal((await auto.renewCertificate(legacy)).ok, false, 'reserved even if files are missing');
+  auto.writeCertFiles(target.folder, domains, key, pem);
+  const before = fs.statSync(path.join(dir, 'cert.pem')).ino;
+  assert.equal((await auto.renewCertificate(legacy)).ok, false);
+  assert.equal(fs.statSync(path.join(dir, 'cert.pem')).ino, before);
+  assert.equal(auto.listCertificates().find(c => c.id === legacy.id).folder, folder);
+  assert.equal(issue.mock.callCount(), 0);
+  state.write('certificates.json', auto.listCertificates().filter(c => c.id !== newer.id));
+  assert.equal((await auto.renewCertificate(legacy)).ok, false, 'untracked files are protected too');
+  fs.renameSync(dir, dir + '-saved');
+  assert.equal((await auto.renewCertificate(legacy)).ok, true);
+  assert.equal(issue.mock.callCount(), 1);
+  state.acquire('certificate:' + dir)();
+});
+
 test('failed deployment can be retried without repeating issuance', async t => {
   let issued = 0;
   t.mock.method(auto, 'issueWithProvider', async () => {
@@ -225,6 +258,8 @@ test('DSM replaces only the exact named certificate and logs out', async t => {
 
 test('manual issuance, staging test and revocation use separate ACME actions', async t => {
   const acme = require('acme-client');
+  const original = execFileSync('/usr/bin/openssl', ['req', '-key', keyFile, '-new', '-x509', '-config', config,
+    '-subj', '/CN=example.org', '-days', '123']).toString();
   const calls = [];
   class FakeACME {
     constructor({ directoryUrl }) { assert.equal(directoryUrl, acme.directory.letsencrypt.staging); }
@@ -235,7 +270,7 @@ test('manual issuance, staging test and revocation use separate ACME actions', a
     async completeChallenge() { calls.push('validated'); }
     async waitForValidStatus() {}
     async finalizeOrder() { return {}; }
-    async getCertificate() { return pem; }
+    async getCertificate() { return original; }
     async revokeCertificate(content) { assert.equal(new crypto.X509Certificate(content).subject, 'CN=example.org'); calls.push('revoked'); }
   }
   const client = acme.Client;
@@ -274,6 +309,48 @@ test('manual issuance, staging test and revocation use separate ACME actions', a
   await request('manage/' + id + '/revoke', {});
   assert(current().revoked);
   assert.deepEqual(calls, ['validated', 'tested', 'revoked']);
+  const revoked = auto.certificateInfo(current()).fingerprint;
+  assert(state.revokedFingerprints().has(revoked));
+  const { folder, env } = current();
+  auto.writeCertFiles(folder, domains, key, pem);
+  const next = auto.addCertificate({ folder, domains, env, isolated: true });
+  const ops = require('./operations');
+  const [backup] = fs.readdirSync(path.join(auto.directory(next), '.backups'));
+  const before = auto.certificateInfo(next).fingerprint;
+  assert(backup);
+  assert.deepEqual(ops.versions(auto, next), []);
+  assert.throws(() => ops.rollback(auto, next, { id: backup, fingerprint: revoked, before }), /changed|revoked/i);
+  assert.equal(auto.certificateInfo(next).fingerprint, before);
+});
+
+test('legacy revoked leaves stay blocked after reissue or removal and settings restore', async t => {
+  const saved = auto.listCertificates();
+  t.after(() => state.write('certificates.json', saved));
+  t.mock.method(require('./platform'), 'secretDelete', () => {});
+  const ops = require('./operations');
+  for (const remove of [false, true]) {
+    const folder = fs.mkdtempSync(path.join(root, 'legacy-revoked-'));
+    const original = execFileSync('/usr/bin/openssl', ['req', '-key', keyFile, '-new', '-x509', '-config', config,
+      '-subj', '/CN=example.org', '-days', remove ? '121' : '122']).toString();
+    auto.writeCertFiles(folder, domains, key, original);
+    const c = auto.addCertificate({ ...cert, folder });
+    const fingerprint = auto.certificateInfo(c).fingerprint;
+    const copy = { ...cert, folder: path.join(folder, 'copy') };
+    auto.writeCertFiles(copy.folder, domains, key, original);
+    const settings = path.join(folder, 'settings.json');
+    state.backup(settings);
+    auto.updateCertificate(c.id, { revoked: true });
+    if (remove) auto.removeCertificate(c.id);
+    auto.writeCertFiles(folder, domains, key, pem);
+    auto.addCertificate({ ...cert, folder });
+    state.restore(settings, auto);
+    assert(state.revokedFingerprints().has(fingerprint));
+    assert.deepEqual(ops.versions(auto, c), []);
+    assert.throws(() => auto.writeCertFiles(folder, domains, key, original), /revoked/);
+    const dest = { id: 'test', kind: 'sftp', host: 'example.org', target: '/srv' };
+    assert.match(auto.preview({ ...copy, destinations: [dest] }).blockers.join(), /revoked/);
+    await assert.rejects(delivery.deploy({ ...copy, delivery: dest }, auto, async () => assert.fail('Unexpected upload')), /revoked/);
+  }
 });
 
 test('legacy destination survives adding a second server, partial delivery and individual retry', async t => {
@@ -1119,12 +1196,14 @@ test('failed automatic renewals back off 1-16 hours, then wait for the daily che
   assert.equal(auto.renewalWanted(exhausted, info, true), true);
   // The scheduler records the first retry and reports when it will happen.
   t.mock.method(delivery, 'alert', async () => {});
-  auto.updateCertificate(c.id, { ari: { fingerprint: info.fingerprint, at: past, nextCheck: new Date(Date.now() + 3600000).toISOString() } });
+  auto.updateCertificate(c.id, { reminders: [95], ari: { fingerprint: info.fingerprint, at: past, nextCheck: new Date(Date.now() + 3600000).toISOString() } });
   const [result] = await auto.renewDue();
   assert.equal(result.ok, false);
   const stored = auto.listCertificates()[0];
   assert.equal(stored.renewRetry.count, 1);
   assert.match(stored.history[0].detail, /^Retry /);
+  assert.equal(stored.lastReminder, info.fingerprint + '/95');
+  assert(delivery.alert.mock.calls.some(call => call.arguments[1].includes('Expires ')));
 });
 
 test('tags and notes are validated, and the deployment preview reports changes without contacting servers', async t => {
@@ -1198,7 +1277,7 @@ test('AD CS certificates renew automatically with a stored login, including mana
   // An existing AD CS certificate that is two-thirds through its lifetime.
   const old = sign(forge.pki.publicKeyFromPem(crypto.createPublicKey(first).export({ type: 'spki', format: 'pem' })), 1, Date.now() - 20 * 86400000);
   auto.writeCertFiles(folder, names, first, forge.pki.certificateToPem(old));
-  const c = auto.addCertificate({ folder, domains: names, env: 'imported', ca: 'adcs' });
+  const c = auto.addCertificate({ folder, domains: names, env: 'imported', ca: 'adcs', warnDays: 1 });
   assert.throws(() => enrollment.configure(auto, c, { host: 'ca.example.org', ca: 'Example CA', template: 'WebServer' }), /Windows account/);
   assert.throws(() => enrollment.configure(auto, c, { host: 'bad host', ca: 'Example CA', template: 'WebServer', user: 'u', password: 'p' }), /WinRM host/);
   enrollment.configure(auto, c, { host: 'ca.example.org', ca: 'Example CA', template: 'WebServer', user: 'svc', password: 'renew-secret' });
@@ -1222,6 +1301,7 @@ test('AD CS certificates renew automatically with a stored login, including mana
   stored = auto.listCertificates()[0];
   assert.equal(stored.adcsPending.requestId, 77);
   assert.equal(auto.certificateInfo(stored).fingerprint, before);
+  assert.equal(stored.lastReminder, before + '/1');
   [result] = await auto.renewDue(() => {}, false);
   assert.equal(auto.listCertificates()[0].adcsPending.requestId, 77, 'still waiting for approval');
   approve = true;
@@ -1229,6 +1309,7 @@ test('AD CS certificates renew automatically with a stored login, including mana
   assert.equal(result.ok, true);
   stored = auto.listCertificates()[0];
   assert.equal(stored.adcsPending, null);
+  assert.equal(delivery.alert.mock.calls.filter(call => call.arguments[1].includes('Expires ')).length, 1);
   assert.notEqual(auto.certificateInfo(stored).fingerprint, before);
   assert(!fs.existsSync(path.join(auto.DATA_DIR, 'adcs', 'renew-' + c.id)));
   enrollment.configure(auto, stored, { autoRenew: false });

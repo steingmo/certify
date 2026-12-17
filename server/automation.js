@@ -81,6 +81,14 @@ function friendlyError(err) {
   return msg;
 }
 
+// Older installations only marked the inventory row. Preserve that evidence
+// while the original leaf is still available, before replacing or removing it.
+function rememberLegacyRevocation(cert) {
+  if (!cert?.revoked || cert.revokedFingerprint) return;
+  const fingerprint = certificateInfo(cert)?.fingerprint;
+  if (fingerprint) state.rememberRevocation(fingerprint);
+}
+
 /** Writes certbot-style PEM files and returns what the UI shows. */
 function writeCertFiles(folder, domains, certKey, certChainPem) {
   const acme = getAcme();
@@ -95,6 +103,8 @@ function writeCertFiles(folder, domains, certKey, certChainPem) {
     'fullchain.pem': certChainPem.trim() + '\n',
   };
   const info = acme.crypto.readCertificateInfo(chainParts[0]);
+  rememberLegacyRevocation(listCertificates().find(c => c.revoked && directory(c).toLowerCase() === outDir.toLowerCase()));
+  if (state.revokedFingerprints().has(leaf.fingerprint256)) throw new Error('Cannot restore a revoked certificate.');
   replaceSet(outDir, files, sanitizeFolderName(domains[0]) + '.pfx');
   return {
     outDir,
@@ -207,6 +217,7 @@ function updateCertificate(id, patch) {
 function removeCertificate(id) {
   return state.transaction(() => {
     const cert = listCertificates().find(c => c.id === id);
+    rememberLegacyRevocation(cert);
     if (cert) for (const dest of destinations(cert)) {
       if (delivery.usesLogin(dest.kind)) keychainDelete(delivery.account(id, dest.id, dest.kind));
     }
@@ -609,6 +620,7 @@ function preview(cert, ids) {
     full = fs.readFileSync(path.join(dir, 'fullchain.pem'));
     if (!leaf.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(path.join(dir, 'privkey.pem'))))) blockers.push('The private key does not match the certificate.');
   } catch { blockers.push('The certificate, chain or private key file is missing.'); leaf = null; }
+  if (leaf && state.revokedFingerprints().has(leaf.fingerprint256)) blockers.push('The certificate was revoked.');
   if (leaf && Date.parse(leaf.validTo) <= Date.now()) blockers.push('The certificate has expired.');
   const profiles = state.profiles();
   const compare = leaf ? require('./operations').comparison(module.exports,cert,leaf,selected) : () => [];
@@ -675,17 +687,34 @@ async function renew(cert, log, automatic = false) {
   if (cert.revoked || (!adcs && (cert.env === 'imported' || !cert.providerId))) throw new Error('Select a DNS provider for an active certificate.');
   const folder = cert.env === 'staging' && !cert.isolated ? path.join(cert.folder, '.staging') : cert.folder;
   const fingerprint = certificateInfo(cert)?.fingerprint || null;
-  let result;
+  let release;
   try {
-    result = adcs ? await require('./enrollment').renew(module.exports, cert, log)
-      : await module.exports.issueWithProvider({ ...cert, folder, replaces: replacesId(cert) }, log);
-  } catch (err) {
-    const error = friendlyError(err);
-    const renewRetry = automatic ? renewal.failedRetry(cert.renewRetry, fingerprint) : cert.renewRetry || null;
-    record(cert.id, 'Renewal', error, { lastRun: new Date().toISOString(), lastError: error, renewRetry },
-      renewRetry?.at ? 'Retry ' + renewRetry.at : '');
-    return { cert, ok: false, error, retryAt: renewRetry?.at || null };
-  }
+    let result;
+    try {
+      if (cert.env === 'staging') {
+        // locked() owns the old path. Hold the new one through registration too.
+        const target = directory({ ...cert, folder });
+        const migrating = folder !== cert.folder;
+        if (migrating) release = state.acquire('certificate:' + target);
+        const occupied = listCertificates().some(c => c.id !== cert.id && directory(c).toLowerCase() === target.toLowerCase());
+        if (occupied || (migrating && fs.existsSync(target) && fs.readdirSync(target).length)) {
+          throw new Error('The staging folder is already in use. Request a staging certificate in a separate folder.');
+        }
+      }
+      result = adcs ? await require('./enrollment').renew(module.exports, cert, log)
+        : await module.exports.issueWithProvider({ ...cert, folder, replaces: replacesId(cert) }, log);
+    } catch (err) {
+      const error = friendlyError(err);
+      const renewRetry = automatic ? renewal.failedRetry(cert.renewRetry, fingerprint) : cert.renewRetry || null;
+      record(cert.id, 'Renewal', error, { lastRun: new Date().toISOString(), lastError: error, renewRetry },
+        renewRetry?.at ? 'Retry ' + renewRetry.at : '');
+      return { cert, ok: false, error, retryAt: renewRetry?.at || null };
+    }
+    return await finishRenewal(cert, folder, result, log);
+  } finally { release?.(); }
+}
+
+async function finishRenewal(cert, folder, result, log) {
   if (result.pending) {
     record(cert.id, 'Renewal requested', null, { lastRun: new Date().toISOString(), lastError: null, renewRetry: null }, result.detail || '');
     return { cert, ok: true, pending: true, message: result.message };
@@ -742,10 +771,14 @@ function renewalWanted(cert, info, daily) {
 
 async function scheduled(cert, daily, log, results, messages) {
   if (cert.revoked) return;
-  const info = certificateInfo(cert);
+  let info = certificateInfo(cert);
   cert = await refreshRenewalInfo(cert, info, messages);
   if (renewalWanted(cert, info, daily)) {
     const result = await renew(cert, log, true);
+    // Approval can be pending, or issuance can succeed while delivery fails.
+    // Check the leaf that is actually installed, including after migration.
+    cert = result.cert;
+    info = certificateInfo(cert);
     results.push(result);
     messages.push(result.pending ? result.message : result.ok ? 'Renewed until ' + new Date(result.notAfter).toLocaleDateString() :
       result.error + (result.retryAt ? ' — retrying ' + new Date(result.retryAt).toLocaleString() : ''));
@@ -763,17 +796,18 @@ async function scheduled(cert, daily, log, results, messages) {
       if (checks.length) {
         try { await rollout(cert, checks, { verify: true, log }); } catch (err) { messages.push(friendlyError(err)); }
       }
-      const days = info ? Math.ceil((Date.parse(info.notAfter) - Date.now()) / 86400000) : -1;
-      const thresholds = cert.reminders || (cert.warnDays ? [cert.warnDays] : []);
-      const milestone = thresholds.filter(n => days <= n).sort((a,b) => a-b)[0];
-      const marker = [info?.fingerprint, days <= 0 ? 'expired' : milestone].join('/');
-      if (milestone && cert.lastReminder !== marker) {
-        messages.push(info ? (days <= 0 ? 'Expired ' : 'Expires ') + new Date(info.notAfter).toLocaleDateString() : 'Certificate files are missing.');
-        updateCertificate(cert.id, { lastReminder: marker });
-      }
     }
   }
-  if (daily && cert.monitor) {
+  if (!daily) return;
+  const days = info ? Math.ceil((Date.parse(info.notAfter) - Date.now()) / 86400000) : -1;
+  const thresholds = cert.reminders || (cert.warnDays ? [cert.warnDays] : []);
+  const milestone = thresholds.filter(n => days <= n).sort((a,b) => a-b)[0];
+  const marker = [info?.fingerprint, days <= 0 ? 'expired' : milestone].join('/');
+  if (milestone && cert.lastReminder !== marker) {
+    messages.push(info ? (days <= 0 ? 'Expired ' : 'Expires ') + new Date(info.notAfter).toLocaleDateString() : 'Certificate files are missing.');
+    updateCertificate(cert.id, { lastReminder: marker });
+  }
+  if (cert.monitor) {
     try { await checkRemote(cert); } catch (err) { messages.push('TLS check: ' + friendlyError(err)); }
   }
 }
