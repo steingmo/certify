@@ -38,6 +38,7 @@ const usesLogin = (k) => !!integrations[k]?.secret || !!devices[k] || k === 'syn
 const state = {
   config: null,
   page: 'dashboard',
+  sort: 'Expires', descending: false, counts: {}, lastRefresh: 0,
   certificates: [],
   providers: [],
   types: [],
@@ -163,6 +164,20 @@ function startImport() {
   navigate('tools');
 }
 
+const inventoryFilters = [
+  ['all', 'All certificates', 'certificate', () => true],
+  ['attention', 'Needs attention', 'triangle-alert', c => certStatus(c).text !== 'Healthy'],
+  ['expiring', 'Expires in 30 days', 'clock-3', c => !c.revoked && certDays(c) > 0 && certDays(c) <= 30],
+  ['auto', 'Auto-renewal', 'repeat-2', c => c.autoRenew && !c.revoked],
+];
+
+const sortValue = {
+  Domain: c => c.domains?.[0] || '',
+  Status: c => certStatus(c).text,
+  Renewal: c => c.revoked ? 'Off' : c.autoRenew ? 'Auto' : 'Manual',
+};
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 async function refresh(background = false) {
   const reqs = [api('bootstrap')];
   if (state.page === 'activity') reqs.push(api('activity?limit=500'));
@@ -178,13 +193,16 @@ async function refresh(background = false) {
   state.providers = boot.providers || [];
   state.types = boot.types || [];
   state.schedulerError = boot.scheduler?.error || '';
-  state.certificates = (boot.certificates || []).sort((a, b) => (certDays(a) ?? -1) - (certDays(b) ?? -1));
+  state.certificates = (boot.certificates || []).sort((a, b) => (Date.parse(a.notAfter) || 0) - (Date.parse(b.notAfter) || 0));
   if (act) state.events = act.events || [];
-  const attention = state.certificates.filter((c) => certStatus(c).text !== 'Healthy').length;
+  state.lastRefresh = Date.now();
+  state.counts = Object.fromEntries(inventoryFilters.map(([id,,, matches]) =>
+    [id, state.certificates.filter(matches).length]));
+  const attention = state.counts.attention;
   window.certify.setTraySummary(`${state.certificates.length} certificates · ${attention} need attention`);
   // Keep live form values and the selection in the user's current control.
   if (background && (!['dashboard', 'health', 'activity', 'calendar', 'deployments'].includes(state.page)
-      || document.querySelector('.modal-backdrop:not(.hidden), dialog[open], input:focus, select:focus, textarea:focus'))) {
+      || document.querySelector('.modal-backdrop:not(.hidden), dialog[open], :popover-open, input:focus, select:focus, textarea:focus'))) {
     renderNav();
     return;
   }
@@ -290,7 +308,7 @@ document.addEventListener('keydown', event => {
 
 function renderNav() {
   const nav = document.getElementById('nav');
-  const attention = state.certificates.filter((c) => certStatus(c).text !== 'Healthy').length;
+  const attention = state.counts.attention;
   const failedDest = state.certificates.reduce((n, c) => n + (c.destinations || []).filter((d) => d.error).length, 0);
   nav.innerHTML = PAGES.map((p, i) => {
     let badge = '';
@@ -500,31 +518,34 @@ function renderDashboard(root) {
     renderFeedback();
   };
 
-  const filters = [
-    ['all', 'All certificates', 'certificate', () => true],
-    ['attention', 'Needs attention', 'triangle-alert', c => certStatus(c).text !== 'Healthy'],
-    ['expiring', 'Expires in 30 days', 'clock-3', c => !c.revoked && certDays(c) > 0 && certDays(c) <= 30],
-    ['auto', 'Auto-renewal', 'repeat-2', c => c.autoRenew && !c.revoked],
-  ];
+  const filters = inventoryFilters;
   const inventory = state.certificates;
   root.innerHTML = `
     ${state.schedulerError ? `<div class="card status-orange">${icon('triangle-alert')} ${esc(state.schedulerError)}</div>` : ''}
     ${inventory.length ? `
       <div class="metrics" aria-label="Filter certificates">
-        ${filters.map(([id, title, glyph, matches]) => `
+        ${filters.map(([id, title, glyph]) => `
           <button data-filter="${id}" aria-pressed="${state.filter === id}">
             <span class="metric-icon">${icon(glyph, 19)}</span>
-            <strong>${inventory.filter(matches).length}</strong><span>${title}</span>
+            <strong>${state.counts[id]}</strong><span>${title}</span>
           </button>`).join('')}
       </div>
       <section class="inventory">
         <div class="inventory-bar">
           <h2>Inventory <span id="result-count"></span></h2>
+          <button class="btn" id="compact" aria-pressed="${localStorage.compactInventory === 'true'}">Compact</button>
           <label class="searchbox">${icon('search',17)}<input type="search" id="dash-search" aria-label="Search certificates" placeholder="Search domain, tag, note or provider" value="${esc(state.query)}" />
             <kbd>Ctrl K</kbd>
           </label>
         </div>
         <div id="results"></div>
+        <div id="cert-actions" popover>
+          <button data-action="details">Export PFX…</button>
+          <button data-action="automation">Renewal settings…</button>
+          <button data-action="deployment">Deployment…</button>
+          <button data-action="copy">Copy domain</button>
+          <button data-action="files">Show in Explorer</button>
+        </div>
       </section>` : `
       <section class="welcome">
         <div class="art" aria-hidden="true"><div class="paper">${icon('certificate',46)}<i></i><i></i><span>${icon('shield-check',30)}</span></div></div>
@@ -543,13 +564,26 @@ function renderDashboard(root) {
   }
   const results = root.querySelector('#results');
   const search = root.querySelector('#dash-search');
+  const compact = root.querySelector('#compact');
+  results.classList.toggle('compact', localStorage.compactInventory === 'true');
+  compact.onclick = () => {
+    const enabled = results.classList.toggle('compact');
+    compact.setAttribute('aria-pressed', enabled);
+    localStorage.compactInventory = String(enabled);
+  };
   function updateRows() {
     const matches = filters.find(([id]) => state.filter === id)[3];
     const rows = inventory.filter(c => matches(c) && [...(c.domains || []), ...(c.tags || []), c.notes, c.provider, c.env, c.ca]
       .join(' ').toLowerCase().includes(state.query.trim().toLowerCase()));
+    const key = sortValue[state.sort];
+    if (key) rows.sort((a, b) => collator.compare(key(a), key(b)));
+    if (state.descending) rows.reverse();
     root.querySelector('#result-count').textContent = rows.length;
     results.innerHTML = rows.length ? `
-      <div class="inventory-row column-labels"><span>Domain</span><span>Status</span><span>Expires</span><span>Renewal</span></div>
+      <div class="inventory-row column-labels">
+        ${['Domain','Status','Expires','Renewal'].map(label => `
+          <button data-sort="${label}" aria-pressed="${state.sort === label}">${label}${state.sort === label ? (state.descending ? ' ↓' : ' ↑') : ''}</button>`).join('')}
+      </div>
       ${rows.map(c => {
         const status = certStatus(c);
         const days = certDays(c);
@@ -559,8 +593,8 @@ function renderDashboard(root) {
           <span class="domain-cell"><span class="domain-icon">${icon('shield-check',20)}</span>
           <span><strong title="${esc(domain)}">${esc(domain)}</strong><small>${esc(details)}</small></span></span>
           <span class="pill ${status.cls}">${esc(status.text)}</span>
-          <span>${days === null ? 'Unknown' : esc(new Date(c.notAfter).toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'}))}
-          <small>${days === null ? 'Check files' : days > 0 ? `${days} day${days === 1 ? '' : 's'} left` : 'Expired'}</small></span>
+          <span><span class="expiry-date">${days === null ? 'Unknown' : esc(new Date(c.notAfter).toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'}))}
+          </span><small class="${days === null ? '' : days <= 7 ? 'urgent' : days <= 30 ? 'soon' : ''}">${days === null ? 'Check files' : days > 0 ? `${days} day${days === 1 ? '' : 's'} left` : 'Expired'}</small></span>
           <span class="renewal">${c.revoked ? 'Off' : c.autoRenew ? icon('repeat-2',15) + 'Auto' : 'Manual'}</span>${icon('chevron-right',16)}
         </button>`;
       }).join('')}` : `<div class="empty"><h3>No matching certificates</h3><button class="btn" id="clear-filter">Clear filters</button></div>`;
@@ -579,7 +613,39 @@ function renderDashboard(root) {
   };
   dropTargets(root);
   search.oninput = () => { state.query = search.value; updateRows(); };
+  const menu = root.querySelector('#cert-actions');
+  results.oncontextmenu = e => {
+    const row = e.target.closest('[data-cert]');
+    if (!row) return;
+    e.preventDefault();
+    const cert = inventory.find(c => c.id === row.dataset.cert);
+    menu.querySelector('[data-action="automation"]').hidden = !!cert.revoked;
+    menu.showPopover();
+    const rect = row.getBoundingClientRect();
+    menu.style.left = Math.max(0, Math.min(e.clientX || rect.left, innerWidth - menu.offsetWidth)) + 'px';
+    menu.style.top = Math.max(0, Math.min(e.clientY || rect.top, innerHeight - menu.offsetHeight)) + 'px';
+    menu.querySelector('button').focus();
+    menu.onclick = event => {
+      const action = event.target.dataset.action;
+      if (!action) return;
+      menu.hidePopover();
+      if (action === 'copy') return navigator.clipboard.writeText(cert.domains?.[0] || '').catch(showError);
+      if (action === 'files') return window.certify.showFile(cert.outDir);
+      state.selectedCertId = cert.id;
+      state.certTab = action;
+      renderCertModal();
+      if (action === 'details') document.getElementById('m-export-pfx').click();
+    };
+  };
   results.onclick = e => {
+    const column = e.target.closest('[data-sort]')?.dataset.sort;
+    if (column) {
+      state.descending = column === state.sort && !state.descending;
+      state.sort = column;
+      updateRows();
+      results.querySelector('[aria-pressed="true"]').focus();
+      return;
+    }
     if (e.target.closest('#clear-filter')) {
       search.value = state.query = '';
       root.querySelector('[data-filter="all"]').click();
@@ -1935,7 +2001,13 @@ async function init() {
   document.getElementById('btn-updates').onclick = () => window.certify.checkUpdates();
   await refresh();
   document.title = 'Certify ' + state.config.version;
-  setInterval(() => { if (!state.busy) refresh(true).catch(showError); }, 60000);
+  const refreshIfDue = () => {
+    if (!state.busy && Date.now() - state.lastRefresh >= (document.hidden ? 300000 : 59000)) {
+      refresh(true).catch(showError);
+    }
+  };
+  setInterval(refreshIfDue, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshIfDue(); });
 }
 
 init().catch((err) => {

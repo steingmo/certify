@@ -227,6 +227,25 @@ kbd { font-family: inherit; font-size: 11px; border: 1px solid var(--border-subt
 .inventory-row.column-labels { cursor: default; font-weight: 600; font-size: 12px; background: var(--surface-alt); color: var(--muted); padding-block: 10px; }
 button.inventory-row:hover { background: color-mix(in srgb,var(--accent-soft) 52%,var(--surface)); }
 button.inventory-row:focus-visible { outline-offset: -3px; }
+.column-labels button, #cert-actions button {
+  background: transparent; border: 0; font: inherit; color: inherit; text-align: left; padding: 0; cursor: pointer;
+}
+.column-labels button:hover, .column-labels [aria-pressed=true], #compact[aria-pressed=true] { color: var(--accent); }
+#compact[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+.inventory-bar { gap: 10px; }
+.inventory-bar h2 { margin-right: auto; }
+.compact .inventory-row[data-cert] { padding-block: 5px; }
+.compact .domain-cell small, .compact .expiry-date { display: none; }
+.inventory-row small.urgent { color: var(--red); font-weight: 600; }
+.inventory-row small.soon { color: var(--orange); font-weight: 600; }
+#cert-actions {
+  position: fixed; inset: auto; margin: 0; padding: 5px; color: inherit;
+  border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--surface);
+  box-shadow: 0 6px 24px #0003;
+}
+#cert-actions button { width: 100%; display: block; padding: 8px 14px; border-radius: 5px; }
+#cert-actions button[hidden] { display: none; }
+#cert-actions button:hover, #cert-actions button:focus-visible { background: var(--accent-soft); }
 .domain-cell, .renewal { display: flex; align-items: center; gap: 10px; }
 .domain-cell > span:last-child { min-width: 0; }
 .domain-icon { flex: none; background: var(--bg); color: var(--muted); }
