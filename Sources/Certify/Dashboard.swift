@@ -143,6 +143,7 @@ private struct Panel: ViewModifier {
 
 struct Dashboard: View {
     @State private var guide = false
+    @State private var exporting: Certificate?
     @EnvironmentObject private var library: Library
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
@@ -245,6 +246,7 @@ struct Dashboard: View {
                 heading("Expires").frame(width: 115, alignment: .leading)
                 heading("Renewal").frame(width: 76, alignment: .leading)
                 Color.clear.frame(width: 12, height: 1)
+                Color.clear.frame(width: 28, height: 1)
             }.font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 18).padding(.vertical, 10).background(.primary.opacity(0.035))
             Divider()
@@ -257,7 +259,7 @@ struct Dashboard: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { cert in
-                            InventoryRow(cert: cert, compact: compact) { tab in
+                            InventoryRow(cert: cert, compact: compact, export: { exporting = cert }) { tab in
                                 library.notice = ""
                                 library.initialTab = tab
                                 library.selection = cert
@@ -355,6 +357,7 @@ struct Dashboard: View {
             }
         }
         .sheet(isPresented: $guide) { SetupGuide() }
+        .sheet(item: $exporting) { ExportSheet(cert: $0).environmentObject(library).tint(Color.certifyAccent) }
         .onAppear { focusIfRequested() }
         .onChange(of: library.focusSearch) { _ in focusIfRequested() }
     }
@@ -369,6 +372,7 @@ private extension Certificate {
 private struct InventoryRow: View {
     let cert: Certificate
     let compact: Bool
+    let export: () -> Void
     let open: (Int) -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
@@ -413,11 +417,20 @@ private struct InventoryRow: View {
                     Text(cert.renewalLabel)
                 }.frame(width: 76, alignment: .leading)
                 Image(systemName: "chevron.right").foregroundStyle(.tertiary).frame(width: 12)
+                Color.clear.frame(width: 28, height: 1)
             }.padding(.horizontal, 18).padding(.vertical, compact ? 4 : 14)
                 .background(Color.certifyAccent.opacity(hovering ? 0.08 : 0)).contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovering = $0 }.help(cert.domains.joined(separator: ", "))
+        }.buttonStyle(.plain).help(cert.domains.joined(separator: ", "))
+            .overlay(alignment: .trailing) {
+                Button(action: export) {
+                    Image(systemName: "square.and.arrow.up").foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain).padding(.trailing, 18)
+                    .help("Export certificate").accessibilityLabel("Export " + cert.name)
+            }
+            .onHover { hovering = $0 }
             .contextMenu {
-                Button("Export PFX…") { open(0) }
+                Button("Export…") { export() }
                 if !cert.data.flag("revoked") { Button("Renewal settings…") { open(1) } }
                 if cert.canDeploy { Button("Deployment…") { open(2) } }
                 Divider()

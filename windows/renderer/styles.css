@@ -323,3 +323,10 @@ dialog .flex-row { justify-content: flex-end; margin-top: 20px; }
 .preview-list { max-height: 46vh; overflow: auto; }
 .preview-list .row-item > div { display: grid; gap: 3px; }
 .preview-list .icon { vertical-align: -3px; }
+
+/* The export button sits beside the row button; nesting buttons is invalid HTML. */
+.inventory-item { position: relative; }
+.inventory-item .inventory-row, .inventory-row.column-labels { padding-right: 58px; }
+.row-export { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+.row-export:hover, .row-export:focus-visible { background: var(--accent-soft); color: var(--accent); }
+.compact .row-export { height: 26px; }

@@ -540,7 +540,7 @@ function renderDashboard(root) {
         </div>
         <div id="results"></div>
         <div id="cert-actions" popover>
-          <button data-action="details">Export PFX…</button>
+          <button data-action="export">Export…</button>
           <button data-action="automation">Renewal settings…</button>
           <button data-action="deployment">Deployment…</button>
           <button data-action="copy">Copy domain</button>
@@ -589,14 +589,14 @@ function renderDashboard(root) {
         const days = certDays(c);
         const domain = c.domains?.[0] || 'Unknown';
         const details = [c.ca === 'adcs' ? 'Microsoft AD CS' : c.env === 'imported' ? 'Imported' : [c.env === 'staging' ? 'Staging' : c.ca === 'zerossl' ? 'ZeroSSL' : 'Let’s Encrypt', c.provider || 'Manual'].join(' · '), ...(c.tags || [])].join(' · ');
-        return `<button class="inventory-row" draggable="true" data-cert="${esc(c.id)}">
+        return `<div class="inventory-item"><button class="inventory-row" draggable="true" data-cert="${esc(c.id)}">
           <span class="domain-cell"><span class="domain-icon">${icon('shield-check',20)}</span>
           <span><strong title="${esc(domain)}">${esc(domain)}</strong><small>${esc(details)}</small></span></span>
           <span class="pill ${status.cls}">${esc(status.text)}</span>
           <span><span class="expiry-date">${days === null ? 'Unknown' : esc(new Date(c.notAfter).toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'}))}
           </span><small class="${days === null ? '' : days <= 7 ? 'urgent' : days <= 30 ? 'soon' : ''}">${days === null ? 'Check files' : days > 0 ? `${days} day${days === 1 ? '' : 's'} left` : 'Expired'}</small></span>
           <span class="renewal">${c.revoked ? 'Off' : c.autoRenew ? icon('repeat-2',15) + 'Auto' : 'Manual'}</span>${icon('chevron-right',16)}
-        </button>`;
+        </button><button class="row-export" data-export="${esc(c.id)}" title="Export certificate" aria-label="Export ${esc(domain)}">${icon('download',18)}</button></div>`;
       }).join('')}` : `<div class="empty"><h3>No matching certificates</h3><button class="btn" id="clear-filter">Clear filters</button></div>`;
   }
   root.querySelectorAll('[data-filter]').forEach(btn => {
@@ -630,11 +630,11 @@ function renderDashboard(root) {
       if (!action) return;
       menu.hidePopover();
       if (action === 'copy') return navigator.clipboard.writeText(cert.domains?.[0] || '').catch(showError);
+      if (action === 'export') return exportCertificate(cert);
       if (action === 'files') return window.certify.showFile(cert.outDir);
       state.selectedCertId = cert.id;
       state.certTab = action;
       renderCertModal();
-      if (action === 'details') document.getElementById('m-export-pfx').click();
     };
   };
   results.onclick = e => {
@@ -651,6 +651,8 @@ function renderDashboard(root) {
       root.querySelector('[data-filter="all"]').click();
       search.focus();
     }
+    const exported = e.target.closest('[data-export]')?.dataset.export;
+    if (exported) return exportCertificate(inventory.find(c => c.id === exported));
     const row = e.target.closest('[data-cert]');
     if (!row) return;
     state.selectedCertId = row.dataset.cert;
@@ -1789,6 +1791,34 @@ function drawCSR(root) {
   };
 }
 
+const exportFormats = { pfx: 'PFX with private key', pem: 'PEM certificate chain', der: 'DER certificate', cer: 'CER certificate' };
+const exportName = cert => cert?.outDir?.split(/[\\/]/).filter(Boolean).pop() || 'certificate';
+
+// Dashboard export in any format offered by Certificate tools.
+async function exportCertificate(cert) {
+  if (state.busy) return;
+  const answer = ask('Export ' + cert.domains[0], `
+    <div class="field"><label>Save as</label><select name="format" id="x-format">${Object.entries(exportFormats).map(([id, name]) => `<option value="${id}">${name}</option>`).join('')}</select></div>
+    <div id="x-pass"><div class="field"><label>New PFX password</label><input type="password" name="password" required placeholder="Protect the exported file"></div></div>
+    <label id="x-key" hidden><input type="checkbox" name="includeKey"> Include unencrypted private key</label>`, 'Export…');
+  const format = document.getElementById('x-format');
+  format.onchange = () => {
+    const pass = document.getElementById('x-pass');
+    pass.hidden = format.value !== 'pfx';
+    pass.querySelector('input').required = !pass.hidden;
+    document.getElementById('x-key').hidden = format.value !== 'pem';
+  };
+  const input = await answer;
+  if (!input) return;
+  const output = await window.certify.saveFile(exportName(cert) + '.' + input.format);
+  if (!output) return;
+  perform('Exporting…', async () => {
+    const result = await api('tools', { action: input.format, certificateId: cert.id, output,
+      exportPassword: input.format === 'pfx' ? input.password : '', includeKey: input.format === 'pem' && !!input.includeKey });
+    state.notice = result.message;
+  });
+}
+
 function renderTools(root) {
   const actions = { inspect: 'Inspect certificate', import: 'Import certificate', convert: 'Convert certificate', csr: 'Create CSR', tls: 'Check live TLS' };
   root.innerHTML = `<section class="card">
@@ -1803,15 +1833,21 @@ function renderTools(root) {
     const pick = (id, label, placeholder) => `<div class="field"><label>${label}</label>
       <div class="field-row"><input id="${id}" type="text" placeholder="${placeholder}"><button class="btn" data-pick="${id}">${icon('folder-open',16)}Browse…</button></div></div>`;
     const secret = (id, label, hint) => `<div class="field"><label>${label}</label><input id="${id}" type="password" placeholder="${hint}"></div>`;
+    const sources = ['inspect', 'convert'].includes(action) ? state.certificates : [];
+    if (!sources.some(c => c.id === state.toolSource)) state.toolSource = '';
     root.querySelector('#tool-fields').innerHTML = `
-      ${action === 'tls' ? '<div class="field"><label>Server address</label><input type="text" id="t-host" placeholder="example.com:443"></div>'
+      ${sources.length ? `<div class="field"><label>Certificate from</label><select id="t-source"><option value="">A file</option>${sources.map(c =>
+        `<option value="${esc(c.id)}" ${state.toolSource === c.id ? 'selected' : ''}>${esc([c.domains[0], c.env === 'imported' ? 'Imported' : c.env === 'staging' ? 'Staging' : '', c.notAfter?.slice(0, 10)].filter(Boolean).join(' · '))}</option>`).join('')}</select></div>
+        <p class="hint" id="t-saved">Uses the certificate and private key saved by Certify.</p>` : ''}
+      <div id="t-files">${action === 'tls' ? '<div class="field"><label>Server address</label><input type="text" id="t-host" placeholder="example.com:443"></div>'
       : `${pick('t-file', 'Certificate file', 'Select a PFX, P12, PEM or DER file')}
          ${secret('t-pass', 'File password (if encrypted)', 'Enter the password for this file')}
-         <details><summary>Use a separate private key</summary>${pick('t-key', 'PEM private key', 'Select a matching key file')}</details>`}
+         <details><summary>Use a separate private key</summary>${pick('t-key', 'PEM private key', 'Select a matching key file')}</details>`}</div>
       ${action === 'import' ? '<p class="hint">Certify saves a local copy. Imported private keys are stored unencrypted in your user profile. You need a matching key to deploy.</p>' : ''}
       ${action === 'convert' ? `<div class="field"><label>Save as</label><select id="t-format">
-        <option value="pem">PEM certificate chain</option><option value="pfx">PFX with private key</option><option value="der">DER certificate</option><option value="cer">CER certificate</option>
-      </select></div><div id="export-pass" hidden>${secret('t-export','New PFX password','Protect the exported file')}</div>` : ''}
+        ${['pem', 'pfx', 'der', 'cer'].map(id => `<option value="${id}">${exportFormats[id]}</option>`).join('')}
+      </select></div><div id="export-pass" hidden>${secret('t-export','New PFX password','Protect the exported file')}</div>
+      <label id="export-key"><input type="checkbox" id="t-include"> Include unencrypted private key</label>` : ''}
       <button class="btn btn-primary" id="t-run">${actions[action]}${action === 'convert' ? '…' : ''}</button>`;
     root.querySelectorAll('[data-pick]').forEach(b => {
       b.onclick = async () => {
@@ -1820,15 +1856,32 @@ function renderTools(root) {
       };
     });
     const format = root.querySelector('#t-format');
-    if (format) format.onchange = () => { root.querySelector('#export-pass').hidden = format.value !== 'pfx'; };
+    if (format) format.onchange = () => {
+      root.querySelector('#export-pass').hidden = format.value !== 'pfx';
+      root.querySelector('#export-key').hidden = format.value !== 'pem';
+    };
+    const source = root.querySelector('#t-source');
+    const showSource = () => {
+      root.querySelector('#t-files').hidden = !!state.toolSource;
+      if (source) root.querySelector('#t-saved').hidden = !state.toolSource;
+    };
+    if (source) source.onchange = () => {
+      state.toolSource = source.value;
+      state.toolOutput = null;
+      root.querySelector('#tool-result').replaceChildren();
+      showSource();
+    };
+    showSource();
     enhanceFields(root);
     const value = id => root.querySelector('#t-' + id)?.value || '';
     root.querySelector('#t-run').onclick = async () => {
       const operation = format?.value || action;
-      const data = { action: operation, host: value('host').trim(), file: value('file').trim(),
-        keyFile: value('key').trim(), password: value('pass'), exportPassword: operation === 'pfx' ? value('export') : '' };
+      const saved = source && state.certificates.find(c => c.id === source.value);
+      const data = { action: operation, host: value('host').trim(), exportPassword: operation === 'pfx' ? value('export') : '',
+        includeKey: operation === 'pem' && !!root.querySelector('#t-include')?.checked,
+        ...(saved ? { certificateId: saved.id } : { file: value('file').trim(), keyFile: value('key').trim(), password: value('pass') }) };
       if (action === 'convert') {
-        data.output = await window.certify.saveFile('certificate.' + operation);
+        data.output = await window.certify.saveFile(exportName(saved) + '.' + operation);
         if (!data.output) return;
       }
       perform(actions[action] + '…', async () => {

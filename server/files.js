@@ -154,10 +154,24 @@ async function createRequest(input) {
   return {message:'CSR saved. Send only the .csr file to your certificate authority.',request,output,keyFile,encrypted:!!keyPassword};
 }
 
+// Certificate tools and dashboard exports can name a saved certificate
+// instead of a file. Only its ID is accepted; the paths come from the library.
+function savedBundle(auto, id) {
+  const cert = auto.listCertificates().find(c => c.id === id);
+  if (!cert) throw new Error('Certificate not found.');
+  const dir = auto.directory(cert);
+  const file = path.join(dir, 'fullchain.pem');
+  const keyFile = path.join(dir, 'privkey.pem');
+  if (!fs.existsSync(file)) throw new Error('The certificate files are missing from ' + dir);
+  return { cert, source: { file, keyFile: fs.existsSync(keyFile) ? keyFile : '' } };
+}
+
 async function utility(input, auto) {
   const { action, output, exportPassword } = input;
   if (action === 'csr') return createRequest(input);
-  const { certs, privateKey } = readBundle(input);
+  const saved = input.certificateId ? savedBundle(auto, input.certificateId) : null;
+  if (saved && action === 'import') throw new Error('This certificate is already on the dashboard.');
+  const { certs, privateKey } = readBundle(saved ? saved.source : input);
   const leaf = certs[0];
   const match = privateKey && leaf.checkPrivateKey(privateKey);
   const pem = certs.map(c => c.toString().trim() + '\n').join('');
@@ -198,12 +212,14 @@ async function utility(input, auto) {
   if (action === 'pfx') {
     if (!key || !exportPassword) throw new Error('Supply a matching private key and an export password.');
     if (privateKey.asymmetricKeyType !== 'rsa') throw new Error('Windows PFX export requires an RSA key.');
-    atomic(output, auto.buildPfx(key, pem, exportPassword, 'Certify'));
+    atomic(output, auto.buildPfx(key, pem, exportPassword, saved ? saved.cert.domains[0] : 'Certify'));
   } else if (action === 'pem') {
     if (input.includeKey && !key) throw new Error('No private key found.');
     atomic(output, pem + (input.includeKey ? key : ''));
   } else if (['der', 'cer'].includes(action)) atomic(output, leaf.raw);
   else throw new Error('Unknown conversion.');
+  if (saved) require('./state').audit('Exported certificate', saved.cert.domains[0], null,
+    action.toUpperCase() + (action === 'pfx' || (action === 'pem' && input.includeKey) ? ' with private key' : ''));
   return { message: 'Saved ' + output };
 }
 

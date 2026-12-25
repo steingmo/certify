@@ -40,6 +40,15 @@ certificate and matching key under **Certificate tools**. Enter the key
 password if you set one. Certify stores its imported key copy unencrypted
 in the local certificate folder.
 
+## Export a certificate
+
+Select the export button on a dashboard row, or right-click the row and choose
+**Export…**. Save it as PFX, PEM, DER or CER. PFX needs a password. PEM leaves
+the private key out unless you include it, and that key is unencrypted.
+
+**Certificate tools** can use the same certificates: set **Certificate from**
+to one on your dashboard instead of a file, then inspect or export it.
+
 ## Certify 4.4 and 4.5
 
 On macOS and Windows, open **Deployments** and select a certificate. Use the

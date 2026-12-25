@@ -6,6 +6,7 @@ struct ToolsView: View {
     @State private var replacementID = ""
     @State private var action = "inspect"
     @State private var returnToDeployments = false
+    @State private var source = ""
     @State private var file = ""
     @State private var key = ""
     @State private var password = ""
@@ -16,18 +17,24 @@ struct ToolsView: View {
     @State private var output: JSON = [:]
     let choices = ["replace": "Replace existing certificate", "inspect": "Inspect and verify", "import": "Import to dashboard", "pem": "Export PEM",
                    "pfx": "Export Windows PFX", "der": "Export DER", "cer": "Export CER", "csr": "Create CSR", "tls": "Check remote TLS"]
+    /// Everything except import, replace, CSR and TLS can read a dashboard certificate.
+    var usesSource: Bool { ["inspect", "pem", "pfx", "der", "cer"].contains(action) }
+    var saved: Certificate? { usesSource ? library.certificates.first { $0.id == source } : nil }
     func run() {
+        let saved = saved
         var path = ""
         if !["inspect", "tls", "import"].contains(action) {
             let panel = NSSavePanel()
-            panel.nameFieldStringValue = "certificate." + action
+            panel.nameFieldStringValue = (saved?.fileName ?? "certificate") + "." + action
             guard panel.runModal() == .OK, let url = panel.url else { return }
             path = url.path
         }
         library.perform("Processing…") {
-            let result = try await library.api("tools", ["action": action, "file": file, "keyFile": key,
-                "password": password, "exportPassword": exportPassword, "includeKey": includeKey,
-                "host": host, "output": path])
+            var body: JSON = ["action": action, "exportPassword": exportPassword, "includeKey": includeKey,
+                              "host": host, "output": path]
+            if let saved { body["certificateId"] = saved.id }
+            else { body["file"] = file; body["keyFile"] = key; body["password"] = password }
+            let result = try await library.api("tools", body)
             output = result
             if action != "inspect" { password = "" }
             exportPassword = ""
@@ -57,23 +64,35 @@ struct ToolsView: View {
                         Label("Choose a file or drop it here. Include its matching private key if you plan to deploy it.", systemImage: "square.and.arrow.down")
                             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    HStack {
-                        FormInput("Certificate", text: $file, hint: "Drop a PFX, P12, PEM, DER or CER file here")
-                        Button("Choose…") { if let path = chooseFile() { file = path; output = [:] } }
+                    if usesSource && !library.certificates.isEmpty {
+                        Picker("Certificate from", selection: $source) {
+                            Text("A file").tag("")
+                            ForEach(library.certificates) { c in
+                                Text(c.name + " · " + c.originLabel + " · " + String(c.data.string("notAfter").prefix(10))).tag(c.id)
+                            }
+                        }
                     }
-                    HStack {
-                        FormInput("Private key", text: $key, hint: "Optional separate PEM file")
-                        Button("Choose…") { if let path = chooseFile() { key = path } }
+                    if saved == nil {
+                        HStack {
+                            FormInput("Certificate", text: $file, hint: "Drop a PFX, P12, PEM, DER or CER file here")
+                            Button("Choose…") { if let path = chooseFile() { file = path; output = [:] } }
+                        }
+                        HStack {
+                            FormInput("Private key", text: $key, hint: "Optional separate PEM file")
+                            Button("Choose…") { if let path = chooseFile() { key = path } }
+                        }
+                        FormInput("File password", text: $password, hint: "If encrypted, enter the file password", secure: true)
+                    } else {
+                        Text("Uses the certificate and private key saved by Certify.").foregroundStyle(.secondary)
                     }
-                    FormInput("File password", text: $password, hint: "If encrypted, enter the file password", secure: true)
                     if action == "pfx" { FormInput("Export password", text: $exportPassword, hint: "Create a password for the PFX", secure: true) }
                     if action == "pem" { Toggle("Include unencrypted private key", isOn: $includeKey) }
                     if action == "import" { Text("Copies the certificate and any supplied key to Application Support. Imported keys are stored unencrypted with owner-only permissions.") }
                 }
                 if action != "replace" && action != "csr" { HStack {
                     Button(choices[action]!) { run() }.buttonStyle(.borderedProminent)
-                        .disabled(action == "tls" ? host.isEmpty : file.isEmpty)
-                    if action == "inspect" && !file.isEmpty {
+                        .disabled(action == "tls" ? host.isEmpty : (saved == nil && file.isEmpty) || (action == "pfx" && exportPassword.isEmpty))
+                    if action == "inspect" && saved == nil && !file.isEmpty {
                         Button("Import to dashboard…") { action = "import" }
                     }
                 }
@@ -105,12 +124,14 @@ struct ToolsView: View {
                 library.importSource = nil
             }
         }
+        .onChange(of: source) { _ in output = [:] }
         .onChange(of: file) { _ in output = [:]; password = ""; key = "" }
         .onChange(of: key) { _ in output = [:] }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first, first.isFileURL else { return false }
             if action == "replace" || action == "csr" { return false }
             if action != "import" { action = "inspect" }
+            source = ""
             file = first.path; key = ""; password = ""; output = [:]
             if action == "inspect", !["pfx", "p12"].contains(first.pathExtension.lowercased()) { run() }
             return true

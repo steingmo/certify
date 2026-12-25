@@ -74,6 +74,33 @@ test('inspect, export, reimport, verify and generate a CSR', async () => {
   assert.equal((await inspect({ file, keyFile: output + '.key' })).keyMatch, 'Mismatch');
 });
 
+test('exports a dashboard certificate by ID without a source file', async () => {
+  auto.writeCertFiles(root, domains, key, pem);
+  const c = auto.addCertificate(cert);
+  const run = options => utility({ certificateId: c.id, ...options }, auto);
+  const original = await run({ action: 'inspect' });
+  assert.equal(original.keyMatch, 'Matches');
+  for (const action of ['pfx', 'pem', 'der', 'cer']) {
+    const output = path.join(root, 'saved.' + action);
+    // The library decides the paths, even if a file is also supplied.
+    await run({ action, output, file: '/missing', keyFile: '/missing', exportPassword: 'test', includeKey: true });
+    assert.equal((await utility({ action: 'inspect', file: output, password: 'test' }, auto)).fingerprint, original.fingerprint);
+  }
+  const publicOnly = path.join(root, 'public.pem');
+  await run({ action: 'pem', output: publicOnly });
+  assert.doesNotMatch(fs.readFileSync(publicOnly, 'utf8'), /PRIVATE KEY/);
+  assert.equal(require('./state').activity(1)[0].detail, 'PEM');
+  await assert.rejects(run({ action: 'pfx', output: path.join(root, 'no.pfx') }), /export password/);
+  await assert.rejects(run({ action: 'import' }), /already on the dashboard/);
+  await assert.rejects(utility({ certificateId: 'unknown', action: 'inspect' }, auto), /not found/);
+  const keyPath = path.join(dir, 'privkey.pem');
+  fs.renameSync(keyPath, keyPath + '.away');
+  try {
+    await run({ action: 'cer', output: path.join(root, 'nokey.cer') });
+    await assert.rejects(run({ action: 'pem', includeKey: true, output: path.join(root, 'no.pem') }), /No private key/);
+  } finally { fs.renameSync(keyPath + '.away', keyPath); }
+});
+
 test('missing PFX password queues export without blocking renewal', async t => {
   const c = auto.addCertificate({ ...cert, providerId: 'test', pfx: true });
   t.mock.method(auto, 'keychainGet', () => null);
