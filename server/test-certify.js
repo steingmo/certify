@@ -1,4 +1,4 @@
-const { test, after } = require('node:test');
+const { test, after, beforeEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,6 +9,14 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'certify-test-'));
 process.env.CERTIFY_DATA_DIR = root;
 process.env.CERTIFY_NO_SCHEDULER = '1';
 process.env.CERTIFY_SESSION = crypto.randomUUID();
+// A temporary data directory still shares the macOS login Keychain.
+// Replace the OS adapter before loading any consumers, including HTTP routes.
+const platform = require('./platform');
+const testSecrets = new Map();
+mock.method(platform, 'secretGet', (_, account) => testSecrets.get(account) ?? null);
+mock.method(platform, 'secretSet', (_, account, value) => { testSecrets.set(account, structuredClone(value)); });
+mock.method(platform, 'secretDelete', (_, account) => { testSecrets.delete(account); });
+beforeEach(() => testSecrets.clear());
 const auto = require('./automation');
 const { utility } = require('./files');
 const delivery = require('./delivery');
@@ -99,6 +107,41 @@ test('exports a dashboard certificate by ID without a source file', async () => 
     await run({ action: 'cer', output: path.join(root, 'nokey.cer') });
     await assert.rejects(run({ action: 'pem', includeKey: true, output: path.join(root, 'no.pem') }), /No private key/);
   } finally { fs.renameSync(keyPath + '.away', keyPath); }
+});
+
+test('exports protect managed files, backups and input files through directory aliases', async t => {
+  const library = auto.listCertificates();
+  t.after(() => require('./state').write('certificates.json', library));
+  const folder = fs.mkdtempSync(path.join(root, 'export-'));
+  const c = auto.addCertificate({ ...cert, folder });
+  const target = auto.directory(c);
+  auto.writeCertFiles(folder, domains, key, pem);
+  auto.writeCertFiles(folder, domains, key, pem);
+  const pfx = auto.exportPfx(c, 'test', false);
+  const alias = path.join(folder, 'alias');
+  fs.symlinkSync(target, alias, 'junction');
+  const backup = path.join(target, '.backups', fs.readdirSync(path.join(target, '.backups'))[0]);
+  const saved = { certificateId: c.id };
+  const external = { file, keyFile };
+  for (const [source, action, output] of [
+    [saved, 'pem', path.join(target, 'privkey.pem')],
+    [saved, 'cer', path.join(alias, 'cert.pem')],
+    [external, 'der', path.join(target, 'chain.pem')],
+    [external, 'pfx', path.join(target, 'fullchain.pem')],
+    [saved, 'pfx', pfx],
+    [saved, 'pem', path.join(backup, 'privkey.pem')],
+    [external, 'pem', keyFile],
+    [external, 'der', file],
+  ]) {
+    const before = fs.readFileSync(output);
+    await assert.rejects(utility({ ...source, action, output, exportPassword: 'test' }, auto), /Choose a different export file/);
+    assert.deepEqual(fs.readFileSync(output), before);
+  }
+  await assert.rejects(utility({ ...external, action: 'pem', output: path.join(alias, 'PRIVKEY.PEM') }, auto),
+    /Choose a different export file/);
+  const copy = path.join(target, 'public-copy.pem');
+  await utility({ ...saved, action: 'pem', output: copy }, auto);
+  assert.equal(fs.readFileSync(copy, 'utf8'), pem);
 });
 
 test('missing PFX password queues export without blocking renewal', async t => {
@@ -353,7 +396,6 @@ test('manual issuance, staging test and revocation use separate ACME actions', a
 test('legacy revoked leaves stay blocked after reissue or removal and settings restore', async t => {
   const saved = auto.listCertificates();
   t.after(() => state.write('certificates.json', saved));
-  t.mock.method(require('./platform'), 'secretDelete', () => {});
   const ops = require('./operations');
   for (const remove of [false, true]) {
     const folder = fs.mkdtempSync(path.join(root, 'legacy-revoked-'));
@@ -707,6 +749,7 @@ test('ZeroSSL CA uses production directory, separate account key and Keychain EA
   const get = async route => (await fetch(base + route, { headers })).json();
 
   await post('settings', { action: 'zerossl', kid: 'kid-123', hmacKey: 'hmac-secret-456' });
+  assert(testSecrets.has('ca-zerossl'));
   const boot = await get('bootstrap');
   assert.equal(boot.zerosslConfigured, true);
   assert(!JSON.stringify(boot).includes('hmac-secret-456'));
@@ -717,6 +760,7 @@ test('ZeroSSL CA uses production directory, separate account key and Keychain EA
   assert(fs.existsSync(path.join(auto.DATA_DIR, 'account-zerossl.pem')));
 
   await post('settings', { action: 'zerossl', clear: true });
+  assert(!testSecrets.has('ca-zerossl'));
   assert.equal((await get('bootstrap')).zerosslConfigured, false);
 });
 

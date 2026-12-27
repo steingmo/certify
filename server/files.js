@@ -166,12 +166,37 @@ function savedBundle(auto, id) {
   return { cert, source: { file, keyFile: fs.existsSync(keyFile) ? keyFile : '' } };
 }
 
+// Atomic rename replaces the destination directory entry. Resolve the parent
+// even for a new file, and compare case-insensitively on Mac and Windows.
+function exportPath(output, source, auto) {
+  if (!output || !path.isAbsolute(output)) throw new Error('Choose an export file.');
+  const parent = fs.realpathSync.native(path.dirname(output));
+  const target = path.join(parent, path.basename(output));
+  const canonical = file => (fs.existsSync(file) ? fs.realpathSync.native(file) : path.resolve(file)).toLowerCase();
+  const blocked = () => { throw new Error('Choose a different export file. This path is reserved for a certificate, private key or backup.'); };
+  const paths = new Set([target.toLowerCase(), canonical(target)]);
+  for (const file of [source.file, source.keyFile]) {
+    if (file && paths.has(canonical(file))) blocked();
+  }
+  for (const cert of auto.listCertificates()) {
+    const dir = canonical(auto.directory(cert));
+    const pfx = auto.sanitizeFolderName(cert.domains[0]).toLowerCase() + '.pfx';
+    for (const dest of paths) {
+      const relative = path.relative(dir, dest);
+      if (['cert.pem', 'chain.pem', 'fullchain.pem', 'privkey.pem', pfx].includes(relative) ||
+          relative.startsWith('.backups' + path.sep)) blocked();
+    }
+  }
+  return target;
+}
+
 async function utility(input, auto) {
-  const { action, output, exportPassword } = input;
+  const { action, exportPassword } = input;
   if (action === 'csr') return createRequest(input);
   const saved = input.certificateId ? savedBundle(auto, input.certificateId) : null;
   if (saved && action === 'import') throw new Error('This certificate is already on the dashboard.');
-  const { certs, privateKey } = readBundle(saved ? saved.source : input);
+  const source = saved ? saved.source : input;
+  const { certs, privateKey } = readBundle(source);
   const leaf = certs[0];
   const match = privateKey && leaf.checkPrivateKey(privateKey);
   const pem = certs.map(c => c.toString().trim() + '\n').join('');
@@ -209,6 +234,7 @@ async function utility(input, auto) {
     auto.addCertificate({ domains: leaf.subjectAltName.split(', ').filter(s => s.startsWith('DNS:')).map(s => s.slice(4)), env: 'imported', folder, autoRenew: false });
     return { message: 'Imported into ' + dir };
   }
+  const output = exportPath(input.output, source, auto);
   if (action === 'pfx') {
     if (!key || !exportPassword) throw new Error('Supply a matching private key and an export password.');
     if (privateKey.asymmetricKeyType !== 'rsa') throw new Error('Windows PFX export requires an RSA key.');
@@ -220,7 +246,7 @@ async function utility(input, auto) {
   else throw new Error('Unknown conversion.');
   if (saved) require('./state').audit('Exported certificate', saved.cert.domains[0], null,
     action.toUpperCase() + (action === 'pfx' || (action === 'pem' && input.includeKey) ? ' with private key' : ''));
-  return { message: 'Saved ' + output };
+  return { message: 'Saved ' + input.output };
 }
 
 module.exports = { atomic, replaceSet, utility, describe, decodePfx };
